@@ -57,3 +57,10 @@ def _plain(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_plain(v) for v in value]
     return value
+
+
+def sent_value(sent: Dict[str, str]) -> Any:
+    """The parsed value of a JSON config input: a copy, so later edits to the
+    caller's dict do not show up in the returned version. ``None`` for YAML,
+    which only the server parses."""
+    return json.loads(sent['text']) if sent['format'] == 'json' else None

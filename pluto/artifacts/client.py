@@ -39,15 +39,16 @@ class ArtifactClient:
         self, project: str, ref: str, timeout: Optional[float] = None
     ) -> Dict[str, Any]:
         params = {'projectName': project, 'ref': ref}
-        return self._request('GET', '/resolve', params=params, timeout=timeout)[
-            'version'
-        ]
+        body = self._request('GET', '/resolve', params=params, timeout=timeout)
+        return _field(body, 'version')
 
     def use(
         self, run_id: int, target: Dict[str, Any], timeout: Optional[float] = None
     ) -> Dict[str, Any]:
         body = {'runId': run_id, 'target': target}
-        return self._request('POST', '/use', json=body, timeout=timeout)
+        result = self._request('POST', '/use', json=body, timeout=timeout)
+        _field(result, 'version')
+        return result
 
     def log(
         self, body: Dict[str, Any], timeout: Optional[float] = None
@@ -69,6 +70,19 @@ class ArtifactClient:
             **kwargs,
         )
         if response.is_success:
-            return response.json()
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                raise ArtifactRequestError('the server sent no JSON object', 502)
+            return body
         message = _server_error_message(response) or f'HTTP {response.status_code}'
         raise ArtifactRequestError(message, response.status_code)
+
+
+def _field(body: Dict[str, Any], key: str) -> Any:
+    """A required field of a 2xx body; a retryable request error if missing."""
+    if not isinstance(body.get(key), dict):
+        raise ArtifactRequestError(f'the server response has no {key!r}', 502)
+    return body[key]

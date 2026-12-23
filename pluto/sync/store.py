@@ -980,6 +980,29 @@ class SyncStore:
             cursor = self.conn.execute(query + ' ORDER BY created_at ASC', params)
             return [self._record_from_row(row) for row in cursor.fetchall()]
 
+    def get_unsent_artifact_records(
+        self, run_id: Optional[str] = None
+    ) -> List[SyncRecord]:
+        """Artifact logs and uses that failed and are waiting for a retry.
+
+        get_pending_count() counts only PENDING and IN_PROGRESS rows, so without
+        this a shutdown right after a transient failure would mark the run synced.
+        """
+        with self._lock:
+            query = (
+                'SELECT * FROM sync_queue WHERE status = ? AND record_type IN (?, ?)'
+            )
+            params: List[Any] = [
+                int(SyncStatus.FAILED),
+                int(RecordType.ARTIFACT),
+                int(RecordType.ARTIFACT_USE),
+            ]
+            if run_id:
+                query += ' AND run_id = ?'
+                params.append(run_id)
+            cursor = self.conn.execute(query + ' ORDER BY created_at ASC', params)
+            return [self._record_from_row(row) for row in cursor.fetchall()]
+
     def get_abandoned_files(self, run_id: Optional[str] = None) -> List[FileRecord]:
         """Get files permanently abandoned after a terminal failure."""
         with self._lock:

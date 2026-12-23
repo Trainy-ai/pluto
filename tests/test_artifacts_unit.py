@@ -687,3 +687,48 @@ def test_without_a_sync_process_log_and_use_go_through_a_thread(monkeypatch):
         '/api/artifacts/log',
         '/api/artifacts/use',  # retried once from the thread
     ]
+
+
+def test_a_database_error_while_queueing_does_not_end_training(caplog):
+    import sqlite3
+
+    sync = MagicMock()
+    sync.enqueue_artifact.side_effect = sqlite3.OperationalError('database is locked')
+    sync.enqueue_artifact_use.side_effect = sqlite3.OperationalError('locked')
+    run = _run(lambda r: httpx.Response(503), sync_manager=sync)
+    with caplog.at_level(logging.WARNING):
+        run.log_artifact('ckpt', 'checkpoint', uri='gs://b/ckpt/')
+        run.use_artifact(uri='gs://b/in/')  # 503 -> queued -> locked
+    assert 'was not recorded: database is locked' in caplog.text
+
+
+def test_the_returned_config_is_a_snapshot_of_what_was_sent():
+    config = {'seed': 1}
+    pending = _run(sync_manager=MagicMock()).log_artifact('mix', 'm', config=config)
+    config['seed'] = 2
+    assert pending.config == {'seed': 1}
+
+
+def test_a_success_without_a_version_is_queued_not_raised():
+    sync = MagicMock()
+    run = _run(lambda r: httpx.Response(200, json={}), sync_manager=sync)
+    run.use_artifact('mix', type='m', config={'a': 1})
+    sync.enqueue_artifact_use.assert_called_once()
+    with pytest.raises(ArtifactResolveError, match="no 'version'"):
+        run.use_artifact('mix:latest')
+
+
+def test_unsent_artifacts_keep_the_run_from_being_marked_synced(tmp_path, caplog):
+    from pluto.sync.process import SyncProcessManager
+
+    store = SyncStore(str(tmp_path / 'sync.db'))
+    payload = {'name': 'ckpt', 'type': 't', 'uri': '/x'}
+    rid = store.enqueue('r', RecordType.ARTIFACT, payload, 1)
+    store.mark_failed([rid], 'HTTP 503')
+    assert store.get_pending_count('r') == 0  # why a separate check is needed
+
+    manager = SyncProcessManager.__new__(SyncProcessManager)
+    manager.store, manager.run_id, manager.db_path = store, 'r', store.db_path
+    with caplog.at_level(logging.WARNING):
+        assert manager._report_unsent_artifacts()
+    assert 'not sent yet' in caplog.text and 'pluto sync' in caplog.text

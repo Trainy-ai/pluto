@@ -261,7 +261,8 @@ class SyncProcessManager:
         # abandoned files must not be reported as success.
         abandoned = self._report_abandoned_files()
         abandoned_records = self._report_abandoned_records()
-        completed = drained and not abandoned and not abandoned_records
+        unsent = self._report_unsent_artifacts()
+        completed = drained and not abandoned and not abandoned_records and not unsent
         if completed:
             self.store.mark_run_synced(self.run_id)
             logger.info('Sync process completed successfully')
@@ -305,6 +306,19 @@ class SyncProcessManager:
         if abandoned:
             logger.error(_abandoned_records_message(abandoned, self.db_path))
         return abandoned
+
+    def _report_unsent_artifacts(self) -> List['SyncRecord']:
+        """Warn about artifact records that failed transiently and are not sent yet."""
+        try:
+            unsent = self.store.get_unsent_artifact_records(self.run_id)
+        except Exception:
+            return []
+        if unsent:
+            logger.warning(
+                f'{len(unsent)} artifact record(s) are not sent yet; they are kept '
+                f'in {self.db_path}. Run `pluto sync {self.db_path}` to retry.'
+            )
+        return unsent
 
     def _terminate_process(self, timeout: float) -> None:
         """SIGTERM the sync subprocess and reap it, escalating to SIGKILL.

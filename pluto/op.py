@@ -28,7 +28,7 @@ from .api import (
 )
 from .artifacts import ArtifactChangedError, ArtifactResolveError, ArtifactVersion
 from .artifacts.client import ArtifactClient, ArtifactRequestError
-from .artifacts.config import ConfigSource, config_input
+from .artifacts.config import ConfigSource, config_input, sent_value
 from .artifacts.entries import normalize_uri, observe
 from .artifacts.payloads import check_aliases, check_name, path_target
 from .auth import login
@@ -1497,7 +1497,7 @@ class Op:
             name=name,
             type=type,
             uri=payload.get('uri'),
-            config=config if isinstance(config, Mapping) else None,
+            config=sent_value(payload['config']) if 'config' in payload else None,
             project=self.settings.project,
             aliases=payload['aliases'] or [],
             step=step,
@@ -1507,7 +1507,11 @@ class Op:
             return pending
 
         if self._sync_manager is not None:
-            self._sync_manager.enqueue_artifact(payload, int(time.time() * 1000))
+            try:
+                self._sync_manager.enqueue_artifact(payload, int(time.time() * 1000))
+            except sqlite3.OperationalError as e:
+                # As in log(): never let a transient SQLite error end training.
+                logger.warning(f'{tag}: artifact {name!r} was not recorded: {e}')
         else:
             # No sync process (legacy mode): read the checksums and send from a
             # background thread, as tags and config are sent in this mode, so
@@ -1600,7 +1604,7 @@ class Op:
             pending = ArtifactVersion(
                 name=ref,
                 type=type,
-                config=config if isinstance(config, Mapping) else None,
+                config=sent_value(target['config']),
                 project=self.settings.project,
             )
             return self._use_soon(target, pending, on_mismatch)
@@ -1689,9 +1693,12 @@ class Op:
 
     def _queue_use(self, target: Dict[str, Any]) -> None:
         if self._sync_manager is not None:
-            self._sync_manager.enqueue_artifact_use(
-                {'target': target}, int(time.time() * 1000)
-            )
+            try:
+                self._sync_manager.enqueue_artifact_use(
+                    {'target': target}, int(time.time() * 1000)
+                )
+            except sqlite3.OperationalError as e:
+                logger.warning(f'{tag}: artifact use was not recorded: {e}')
         else:
             self._in_background(self._use_now, target)
 
