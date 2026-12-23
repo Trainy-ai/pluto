@@ -1022,3 +1022,37 @@ def test_a_malformed_version_body_converts_without_raising():
 
     run = _run(resolve, sync_manager=MagicMock())
     assert run.use_artifact('llama-sft:best').aliases == []
+
+
+def test_a_row_out_of_retries_still_counts_as_unsent(tmp_path, caplog):
+    from pluto.sync.process import SyncProcessManager, _flush_remaining
+
+    store = SyncStore(str(tmp_path / 'sync.db'))
+    store.register_run('r', 'proj', 42)
+    config = {'format': 'json', 'text': '{}'}
+    payload = {'name': 'm', 'type': 't', 'config': config}
+    rid = store.enqueue('r', RecordType.ARTIFACT, payload, 1)
+    for _ in range(5):
+        store.mark_failed([rid], 'HTTP 503')  # retry_count == sync_process_retry_max
+    assert store.get_failed_count(max_retries=5) == 0  # no retry left...
+    assert store.get_failed_count('r') == 1  # ...but still not sent
+
+    manager = SyncProcessManager.__new__(SyncProcessManager)
+    manager.store, manager.run_id, manager.db_path = store, 'r', store.db_path
+    manager.settings = {'sync_process_retry_max': 5}
+    manager._started = True
+    manager._terminate_process = lambda timeout: None
+    assert manager.stop(timeout=1) is False
+
+    # The drain's last attempt is the one that reaches the limit.
+    store.conn.execute('DELETE FROM sync_queue')
+    rid = store.enqueue('r', RecordType.ARTIFACT, payload, 1)
+    store.mark_failed([rid], 'HTTP 503')
+    log = logging.getLogger('test-last-attempt')
+    with caplog.at_level(logging.INFO, logger='test-last-attempt'):
+        _flush_remaining(
+            store, _uploader(lambda r: httpx.Response(503)), log, 6.0, max_retries=2
+        )
+    assert store.get_failed_count(max_retries=2) == 0
+    assert 'All records synced successfully' not in caplog.text
+    assert 'NOT uploaded' in caplog.text
