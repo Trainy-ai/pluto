@@ -978,3 +978,47 @@ def test_a_root_that_cannot_be_read_is_unverified_not_empty(tmp_path, monkeypatc
     assert observe(str(tmp_path / 'missing')).entries == []
     (tmp_path / 'file').write_bytes(b'x')
     assert observe(str(tmp_path / 'file' / 'below')).entries == []  # NotADirectoryError
+
+
+def test_pluto_sync_does_not_report_success_with_unsent_or_abandoned_artifacts(
+    tmp_path, monkeypatch
+):
+    from pluto.sync import process as process_mod
+
+    def run_sync(handler):
+        monkeypatch.setattr(
+            process_mod, '_SyncUploader', lambda settings, log: _uploader(handler)
+        )
+        settings = {'sync_process_retry_max': 2, 'sync_process_retry_backoff': 0.0}
+        return process_mod.retry_sync(store.db_path, settings, timeout=5)
+
+    store = SyncStore(str(tmp_path / 'sync.db'))
+    config = {'format': 'json', 'text': '{}'}
+    payload = {'name': 'm', 'type': 't', 'config': config}
+    store.enqueue('r', RecordType.ARTIFACT, payload, 1)
+    assert run_sync(lambda request: httpx.Response(503)) is False  # out of retries
+
+    store.conn.execute('DELETE FROM sync_queue')
+    rid = store.enqueue('r', RecordType.ARTIFACT, payload, 1)
+    store.mark_abandoned([rid], 'Artifact exists with another type')
+    assert run_sync(lambda request: httpx.Response(200, json={})) is False
+
+    store.conn.execute('DELETE FROM sync_queue')
+    store.enqueue('r', RecordType.ARTIFACT, payload, 1)
+    ok = {'created': True, 'version': VERSION}
+    assert run_sync(lambda request: httpx.Response(200, json=ok)) is True
+
+
+def test_a_malformed_version_body_converts_without_raising():
+    odd = dict(VERSION, aliases=1)
+    version = ArtifactVersion.from_server(odd, {'status': 1, 'detail': 'x'})
+    assert version.aliases == [] and version.verification is None
+    assert version.verification_detail is None
+    mixed = ArtifactVersion.from_server(dict(VERSION, aliases=['best', 3]))
+    assert mixed.aliases == ['best']
+
+    def resolve(request):
+        return httpx.Response(200, json={'version': odd})
+
+    run = _run(resolve, sync_manager=MagicMock())
+    assert run.use_artifact('llama-sft:best').aliases == []

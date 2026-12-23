@@ -980,20 +980,23 @@ class SyncStore:
             cursor = self.conn.execute(query + ' ORDER BY created_at ASC', params)
             return [self._record_from_row(row) for row in cursor.fetchall()]
 
-    def get_retryable_failed_count(
-        self, max_retries: int, run_id: Optional[str] = None
+    def get_failed_count(
+        self, run_id: Optional[str] = None, max_retries: Optional[int] = None
     ) -> int:
-        """Queue records that failed and are still eligible for a retry.
+        """Queue records that failed and are not sent; with ``max_retries``, only
+        those still eligible for an automatic retry.
 
         get_pending_count() counts only PENDING and IN_PROGRESS rows, so without
-        this a shutdown right after a transient failure would report success and
-        mark the run synced while data is still owed.
+        this a shutdown or `pluto sync` after a failure would report success
+        while data is still owed. Retry loops use the eligible count to decide
+        whether to keep going; success decisions use all of them.
         """
         with self._lock:
-            query = (
-                'SELECT COUNT(*) FROM sync_queue WHERE status = ? AND retry_count < ?'
-            )
-            params: List[Any] = [int(SyncStatus.FAILED), max_retries]
+            query = 'SELECT COUNT(*) FROM sync_queue WHERE status = ?'
+            params: List[Any] = [int(SyncStatus.FAILED)]
+            if max_retries is not None:
+                query += ' AND retry_count < ?'
+                params.append(max_retries)
             if run_id:
                 query += ' AND run_id = ?'
                 params.append(run_id)

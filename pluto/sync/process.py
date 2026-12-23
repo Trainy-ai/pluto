@@ -310,9 +310,7 @@ class SyncProcessManager:
     def _report_unsent_records(self) -> int:
         """Warn about records that failed transiently and are not sent yet."""
         try:
-            unsent = self.store.get_retryable_failed_count(
-                self.settings.get('sync_process_retry_max', 5), self.run_id
-            )
+            unsent = self.store.get_failed_count(self.run_id)
         except Exception:
             return 0
         if unsent:
@@ -1044,13 +1042,18 @@ def _flush_remaining(
         # pass that fails would end in a success report.
         return (
             store.get_pending_count()
-            + store.get_retryable_failed_count(max_retries)
+            + store.get_failed_count(max_retries=max_retries)
             + store.get_pending_file_count()
         )
 
     def report_final_state(message: str) -> None:
         """Honest exit report: never claim success while payloads are owed."""
-        pending = get_total_pending()
+        # Every failed row, including those out of retries: still not sent.
+        pending = (
+            store.get_pending_count()
+            + store.get_failed_count()
+            + store.get_pending_file_count()
+        )
         abandoned = store.get_abandoned_files()
         abandoned_records = store.get_abandoned_records()
         if abandoned_records:
@@ -1166,10 +1169,28 @@ def retry_sync(
         pending_files = store.get_pending_file_count()
         total = pending_records + pending_files
 
+        def owed(retryable_only: bool = True) -> int:
+            # Retry loops stop once no row can be retried; the result counts
+            # every failed row, including those out of retries.
+            failed = store.get_failed_count(
+                max_retries=max_retries if retryable_only else None
+            )
+            return store.get_pending_count() + failed + store.get_pending_file_count()
+
+        def none_abandoned() -> bool:
+            # Abandoned artifact records cannot be retried, but they are lost
+            # lineage: never report the database as fully synced.
+            abandoned = store.get_abandoned_records()
+            if abandoned:
+                log.error(_abandoned_records_message(abandoned, store.db_path))
+                if verbose:
+                    print(f'{len(abandoned)} artifact record(s) were abandoned.')
+            return not abandoned
+
         if total == 0:
             if verbose:
                 print('No pending records to sync.')
-            return True
+            return none_abandoned()
 
         if verbose:
             if reset_count:
@@ -1186,14 +1207,14 @@ def retry_sync(
         while True:
             elapsed = time.time() - start
             if elapsed >= timeout:
-                remaining = store.get_pending_count() + store.get_pending_file_count()
+                remaining = owed(retryable_only=False)
                 if verbose:
                     print(
                         f'Timeout after {timeout:.0f}s. '
                         f'Synced {total_synced}, '
                         f'{remaining} remain in SQLite.'
                     )
-                return remaining == 0
+                return none_abandoned() and remaining == 0
 
             # drain=True: this is an operator-invoked recovery loop bounded by
             # `timeout` — select rows regardless of backoff recency, and keep
@@ -1210,11 +1231,17 @@ def retry_sync(
                 drain=True,
             )
             if synced == 0:
-                remaining = store.get_pending_count() + store.get_pending_file_count()
-                if remaining == 0:
+                if owed() == 0:
+                    remaining = owed(retryable_only=False)
                     if verbose:
-                        print(f'All {total_synced} records synced successfully.')
-                    return True
+                        if remaining:
+                            print(
+                                f'Synced {total_synced}; {remaining} failed and '
+                                f'remain in SQLite.'
+                            )
+                        else:
+                            print(f'All {total_synced} records synced successfully.')
+                    return none_abandoned() and remaining == 0
                 time.sleep(1.0)
                 continue
 

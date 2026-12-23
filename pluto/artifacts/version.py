@@ -69,7 +69,13 @@ class ArtifactVersion:
         version: Dict[str, Any],
         verification: Optional[Dict[str, Any]] = None,
     ) -> 'ArtifactVersion':
-        status = (verification or {}).get('status')
+        # Tolerant of a malformed body: every field is read with .get(), and
+        # the two that are transformed are checked first, so a conversion can
+        # never raise outside the request's error handling.
+        verification = verification if isinstance(verification, dict) else {}
+        status = verification.get('status')
+        aliases = version.get('aliases')
+        detail = verification.get('detail')
         return cls(
             name=version.get('artifactName'),
             type=version.get('type'),
@@ -78,11 +84,13 @@ class ArtifactVersion:
             version=version.get('version'),
             id=version.get('id'),
             project=version.get('projectName'),
-            aliases=list(version.get('aliases') or []),
+            aliases=[a for a in aliases if isinstance(a, str)]
+            if isinstance(aliases, list)
+            else [],
             step=version.get('producedAtStep'),
             produced_by=version.get('producedBy'),
-            verification=status.lower() if status else None,
-            verification_detail=(verification or {}).get('detail'),
+            verification=status.lower() if isinstance(status, str) else None,
+            verification_detail=detail if isinstance(detail, dict) else None,
             entries=version.get('entries'),
             digest=version.get('digest'),
             verifiable=version.get('verifiable'),
