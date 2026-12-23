@@ -4,6 +4,9 @@
   "package_version": "0.0.29",
   "public_api": [
     "Artifact",
+    "ArtifactChangedError",
+    "ArtifactResolveError",
+    "ArtifactVersion",
     "Audio",
     "Data",
     "File",
@@ -54,6 +57,19 @@
         "pluto.op.Op.finish",
         "pluto.op.Op.add_tags",
         "pluto.op.Op.remove_tags"
+      ]
+    },
+    {
+      "slug": "artifacts",
+      "file": "artifacts.mdx",
+      "title": "Artifacts & lineage",
+      "group": "Core",
+      "symbols": [
+        "pluto.op.Op.log_artifact",
+        "pluto.op.Op.use_artifact",
+        "pluto.artifacts.version.ArtifactVersion",
+        "pluto.artifacts.version.ArtifactChangedError",
+        "pluto.artifacts.version.ArtifactResolveError"
       ]
     },
     {

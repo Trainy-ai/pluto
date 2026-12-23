@@ -144,6 +144,10 @@ class RecordType(IntEnum):
     TAGS = 4
     SYSTEM = 5
     CONSOLE = 6  # stdout/stderr logs
+    ARTIFACT = 7  # run.log_artifact: a version this run produced
+    ARTIFACT_USE = (
+        8  # run.use_artifact by path or config, queued when the server was unreachable
+    )
 
 
 @dataclass
@@ -604,6 +608,34 @@ class SyncStore:
                 params,
             )
 
+    @_retry_on_locked
+    def mark_abandoned(
+        self,
+        record_ids: List[int],
+        error_message: str,
+    ) -> None:
+        """Permanently abandon queue records (terminal, classified failures only).
+
+        Reserved for errors that retrying can never fix, such as a non-retryable
+        4xx. Transient failures must use mark_failed instead.
+        """
+        if not record_ids:
+            return
+
+        with self._lock:
+            placeholders = ','.join('?' * len(record_ids))
+            params: List[Any] = [int(SyncStatus.ABANDONED), error_message]
+            params.extend(record_ids)
+            self.conn.execute(
+                f"""
+                UPDATE sync_queue
+                SET status = ?,
+                    error_message = ?
+                WHERE id IN ({placeholders})
+                """,
+                params,
+            )
+
     def get_pending_count(self, run_id: Optional[str] = None) -> int:
         """Get count of pending records."""
         with self._lock:
@@ -746,6 +778,22 @@ class SyncStore:
                 ),
             )
             return cursor.lastrowid or 0
+
+    @staticmethod
+    def _record_from_row(row: sqlite3.Row) -> SyncRecord:
+        return SyncRecord(
+            id=row['id'],
+            run_id=row['run_id'],
+            record_type=RecordType(row['record_type']),
+            payload=json.loads(row['payload_json']),
+            timestamp_ms=row['timestamp_ms'],
+            step=row['step'],
+            status=SyncStatus(row['status']),
+            retry_count=row['retry_count'],
+            created_at=row['created_at'],
+            last_attempt_at=row['last_attempt_at'],
+            error_message=row['error_message'],
+        )
 
     @staticmethod
     def _file_record_from_row(row: sqlite3.Row) -> FileRecord:
@@ -920,6 +968,39 @@ class SyncStore:
                 """,
                 params,
             )
+
+    def get_abandoned_records(self, run_id: Optional[str] = None) -> List[SyncRecord]:
+        """Queue records (artifact logs and uses) abandoned after a terminal failure."""
+        with self._lock:
+            query = 'SELECT * FROM sync_queue WHERE status = ?'
+            params: List[Any] = [int(SyncStatus.ABANDONED)]
+            if run_id:
+                query += ' AND run_id = ?'
+                params.append(run_id)
+            cursor = self.conn.execute(query + ' ORDER BY created_at ASC', params)
+            return [self._record_from_row(row) for row in cursor.fetchall()]
+
+    def get_failed_count(
+        self, run_id: Optional[str] = None, max_retries: Optional[int] = None
+    ) -> int:
+        """Queue records that failed and are not sent; with ``max_retries``, only
+        those still eligible for an automatic retry.
+
+        get_pending_count() counts only PENDING and IN_PROGRESS rows, so without
+        this a shutdown or `pluto sync` after a failure would report success
+        while data is still owed. Retry loops use the eligible count to decide
+        whether to keep going; success decisions use all of them.
+        """
+        with self._lock:
+            query = 'SELECT COUNT(*) FROM sync_queue WHERE status = ?'
+            params: List[Any] = [int(SyncStatus.FAILED)]
+            if max_retries is not None:
+                query += ' AND retry_count < ?'
+                params.append(max_retries)
+            if run_id:
+                query += ' AND run_id = ?'
+                params.append(run_id)
+            return self.conn.execute(query, params).fetchone()[0]
 
     def get_abandoned_files(self, run_id: Optional[str] = None) -> List[FileRecord]:
         """Get files permanently abandoned after a terminal failure."""

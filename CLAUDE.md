@@ -218,6 +218,60 @@ run.remove_tags(["deprecated", "archived"])
   - Neptune compat layer uses native tags API
   - Both `add_tags()` and `remove_tags()` work seamlessly
 
+### Artifact lineage
+
+`run.log_artifact(name, type, uri=… | config=…)` and `run.use_artifact(ref | uri= | config=)`
+record which paths and configs a run produced and used. The files stay in the user's
+storage: Pluto keeps the path and a CRC32C per object. Server side:
+`Trainy-ai/server-private` `/api/artifacts/*` (`web/server/routes/artifacts-openapi.ts`).
+
+- **Checksums** (`pluto/artifacts/entries.py`): CRC32C in GCS's format (base64 of the
+  4-byte big-endian value). Local files are hashed with `google-crc32c`; `gs://` objects
+  are read from metadata through `google-cloud-storage`, else `gcsfs`, only if the job
+  already has one; anything else is recorded by path only (unverified). Pluto's server
+  never reads user storage, so this always runs in the user's process.
+- **`log_artifact` never blocks**: it validates the name, reads a config file, and
+  enqueues `RecordType.ARTIFACT`. The sync process reads the checksums when it sends it
+  (`payloads.log_body`), so a large checkpoint is hashed off the training process.
+  With the sync process disabled (legacy mode) a daemon thread reads and sends it, as
+  tags and config are sent directly in that mode, without the queue's crash safety.
+- **`use_artifact`**: a ref (`name:alias`) blocks on one resolve, because it must return
+  the path, and raises `ArtifactResolveError` if Pluto is unreachable. By `uri=` or
+  `config=`, it tries once with a 1 s timeout (`Op._ARTIFACT_USE_TIMEOUT_S`); a
+  transient failure (network, 5xx, 401) is enqueued as `RecordType.ARTIFACT_USE`, or
+  retried once from a daemon thread in legacy mode, so jobs that know their paths never
+  depend on Pluto being up. A permanent 4xx (e.g. an unregistered path) is a warning,
+  not queued. `on_mismatch='error'` raises `ArtifactChangedError` on a CHANGED/MISSING
+  result. The check runs before the call returns: a metadata read for GCS, a full read
+  of local files. If the request fails, nothing was compared: the returned version is
+  `verification='unverified'` (`Op._not_checked`), with a warning under `'error'`; it
+  does not raise.
+- **Legacy-mode threads** are kept in `Op._artifact_threads` and joined (bounded by
+  `sync_process_shutdown_timeout`) in `_teardown` before the interface switches to
+  give-up-fast, so a final checkpoint logged just before `finish()` is still sent.
+- **Inputs are made JSON-native at the call** (`config.metadata_input`, `check_step`):
+  NumPy/tensor scalars become numbers; NaN in `config=` raises, NaN in `metadata=`
+  becomes `'nan'`. Local scans follow linked directories (raising on a cycle) and
+  gcsfs lists with `ls()` so a listing error makes the path unverified, not partial.
+- **Permanent 4xx** (bad name, a name already used with another type) and "nothing at
+  the path" are terminal: the record is `ABANDONED` with a warning
+  (`SyncStore.mark_abandoned`), not retried forever. A persistent 401 is still retried.
+  Abandoned records are reported at ERROR by `finish()` and `pluto sync`
+  (`get_abandoned_records`), and a run with any is not marked synced, as with abandoned
+  files. A missing `url_artifacts` raises (the record stays FAILED) rather than letting
+  the uploader no-op and the record count as sent; `pluto sync` passes it explicitly.
+  `get_pending_count()` counts only PENDING/IN_PROGRESS, so the completion checks also
+  use `get_failed_count()` (any record type): retry loops (the shutdown drain,
+  `pluto sync`) keep going while `max_retries=` leaves a row eligible, and success
+  decisions (`stop()` marking the run synced, the final report, `retry_sync`'s result)
+  count every FAILED row. `retry_sync` also returns False while artifact records are
+  ABANDONED. Like other queue records, artifacts stop retrying after
+  `sync_process_retry_max` failed flushes; the rows stay in SQLite for `pluto sync`.
+- SQLite errors while enqueueing are logged, not raised, as in `log()`.
+- Names, types and aliases are validated client-side with the server's rules
+  (`payloads.check_name` / `check_aliases`), because a rejection in the sync process
+  could only be logged.
+
 ## Important Implementation Details
 
 ### Thread Safety

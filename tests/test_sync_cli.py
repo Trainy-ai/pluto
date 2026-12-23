@@ -467,6 +467,39 @@ class TestCmdSync:
         assert call_kwargs.kwargs['db_path'] == db_path
         assert call_kwargs.kwargs['timeout'] == 30.0
 
+    def test_sync_passes_the_artifacts_url(self, tmp_path):
+        """Without url_artifacts the uploader cannot send queued artifacts."""
+        from pluto.__main__ import _cmd_sync
+
+        db_path = _make_sync_db(tmp_path, n_pending=1)
+        args = self._make_args(path=db_path, timeout=30.0)
+        with (
+            patch('pluto.__main__._get_auth_token', return_value='tok'),
+            patch('pluto.sync.process.retry_sync', return_value=True) as mock_retry,
+        ):
+            _cmd_sync(args)
+
+        settings = mock_retry.call_args.kwargs['settings_dict']
+        assert settings['url_artifacts'].endswith('/api/artifacts')
+
+    def test_a_db_with_only_abandoned_records_is_not_clean(self, tmp_path):
+        """Abandoned artifact rows reach retry_sync, which reports them."""
+        from pluto.__main__ import _cmd_sync
+
+        db_path = _make_sync_db(tmp_path, n_pending=0)
+        s = SyncStore(db_path)
+        payload = {'name': 'ckpt', 'type': 't', 'uri': '/x'}
+        rid = s.enqueue('run-1', RecordType.ARTIFACT, payload, 1)
+        s.mark_abandoned([rid], 'Artifact exists with another type')
+        s.close()
+        args = self._make_args(path=db_path, timeout=30.0)
+        with (
+            patch('pluto.__main__._get_auth_token', return_value='tok'),
+            patch('pluto.sync.process.retry_sync', return_value=False) as mock_retry,
+        ):
+            _cmd_sync(args)
+        mock_retry.assert_called_once()
+
     def test_blocking_sync_reports_failure(self, tmp_path, capsys):
         """Prints failure message when retry_sync returns False."""
         from pluto.__main__ import _cmd_sync
@@ -500,6 +533,7 @@ class TestCmdSync:
         mock_settings.url_num = 'https://example/ingest/metrics'
         mock_settings.url_data = 'https://example/ingest/data'
         mock_settings.url_file = 'https://example/files'
+        mock_settings.url_artifacts = 'https://example/api/artifacts'
         mock_settings.url_message = 'https://example/ingest/logs'
         mock_settings.url_update_config = 'https://example/api/runs/config/update'
         mock_settings.url_update_tags = 'https://example/api/runs/tags/update'

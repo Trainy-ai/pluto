@@ -23,6 +23,8 @@ build-backend = "poetry.core.masonry.api"
 [tool.poetry.dependencies]
 python = "^3.11"
 GitPython = ">=3.1"
+# CRC32C for artifact lineage checksums (GCS's format); prebuilt wheels, C-accelerated
+google-crc32c = ">=1.5"
 httpx = { extras = ["http2"], version = ">=0.24,<1.0" }
 keyring = ">=24.0"
 keyrings-alt = ">=5.0"

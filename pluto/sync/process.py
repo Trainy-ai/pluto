@@ -67,6 +67,18 @@ class FileUploadResult:
     error: str = ''
 
 
+def _abandoned_records_message(records: List[SyncRecord], db_path: str) -> str:
+    names = ', '.join(
+        repr(r.payload.get('name') or r.payload.get('target', {}).get('uri') or r.id)
+        for r in records[:10]
+    )
+    return (
+        f'{len(records)} artifact record(s) were permanently abandoned after '
+        f'terminal errors and will NOT appear on the server: {names}. See '
+        f'error_message in {db_path} for reasons.'
+    )
+
+
 class _TerminalUploadError(Exception):
     """An upload failure that retrying can never fix."""
 
@@ -248,7 +260,9 @@ class SyncProcessManager:
         # is pointless), but they ARE lost data — a drain that ends with
         # abandoned files must not be reported as success.
         abandoned = self._report_abandoned_files()
-        completed = drained and not abandoned
+        abandoned_records = self._report_abandoned_records()
+        unsent = self._report_unsent_records()
+        completed = drained and not abandoned and not abandoned_records and not unsent
         if completed:
             self.store.mark_run_synced(self.run_id)
             logger.info('Sync process completed successfully')
@@ -282,6 +296,30 @@ class SyncProcessManager:
             f'{names}. See error_message in {self.db_path} for reasons.'
         )
         return abandoned
+
+    def _report_abandoned_records(self) -> List['SyncRecord']:
+        """Surface artifact logs and uses that were permanently abandoned, at ERROR."""
+        try:
+            abandoned = self.store.get_abandoned_records(self.run_id)
+        except Exception:
+            return []
+        if abandoned:
+            logger.error(_abandoned_records_message(abandoned, self.db_path))
+        return abandoned
+
+    def _report_unsent_records(self) -> int:
+        """Warn about records that failed transiently and are not sent yet."""
+        try:
+            unsent = self.store.get_failed_count(self.run_id)
+        except Exception:
+            return 0
+        if unsent:
+            logger.warning(
+                f'{unsent} record(s) failed to upload and are not sent yet; they '
+                f'are kept in {self.db_path}. Run `pluto sync {self.db_path}` to '
+                f'retry.'
+            )
+        return unsent
 
     def _terminate_process(self, timeout: float) -> None:
         """SIGTERM the sync subprocess and reap it, escalating to SIGKILL.
@@ -356,6 +394,28 @@ class SyncProcessManager:
             run_id=self.run_id,
             record_type=RecordType.TAGS,
             payload={'tags': tags},
+            timestamp_ms=timestamp_ms,
+        )
+
+    def enqueue_artifact(self, payload: Dict[str, Any], timestamp_ms: int) -> None:
+        """Enqueue an artifact version this run produced (run.log_artifact).
+
+        The sync process collects the entries (CRC32C from local bytes or GCS
+        metadata) when it sends it, so the training process never waits on that.
+        """
+        self.store.enqueue(
+            run_id=self.run_id,
+            record_type=RecordType.ARTIFACT,
+            payload=payload,
+            timestamp_ms=timestamp_ms,
+        )
+
+    def enqueue_artifact_use(self, payload: Dict[str, Any], timestamp_ms: int) -> None:
+        """Enqueue a use by path or config that could not be recorded right away."""
+        self.store.enqueue(
+            run_id=self.run_id,
+            record_type=RecordType.ARTIFACT_USE,
+            payload=payload,
             timestamp_ms=timestamp_ms,
         )
 
@@ -769,6 +829,7 @@ def _sync_records_batch(
     system_records: List[SyncRecord] = []
     data_records: List[SyncRecord] = []
     console_records: List[SyncRecord] = []
+    artifact_records: List[SyncRecord] = []
 
     for record in records:
         if record.record_type == RecordType.METRIC:
@@ -783,6 +844,8 @@ def _sync_records_batch(
             data_records.append(record)
         elif record.record_type == RecordType.CONSOLE:
             console_records.append(record)
+        elif record.record_type in (RecordType.ARTIFACT, RecordType.ARTIFACT_USE):
+            artifact_records.append(record)
 
     success_ids: List[int] = []
     failed_ids: List[int] = []
@@ -846,6 +909,33 @@ def _sync_records_batch(
         except Exception as e:
             log.warning(f'Failed to upload console logs: {e}')
             failed_ids.extend(r.id for r in console_records)
+            error_msg = str(e)
+
+    # Upload artifact logs and queued uses, one request each
+    abandoned_ids: List[int] = []
+    for record in artifact_records:
+        try:
+            if record.record_type == RecordType.ARTIFACT:
+                uploader.upload_artifact(record)
+            else:
+                uploader.upload_artifact_use(record)
+            success_ids.append(record.id)
+        except PlutoAuthError as e:
+            # The key is bad, which a fix on the user's side can still change.
+            log.warning(f'Failed to upload artifact: {e}')
+            failed_ids.append(record.id)
+            error_msg = str(e)
+        except (PlutoRequestError, _TerminalUploadError) as e:
+            # A permanent 4xx (e.g. the name is already used with another
+            # type) or nothing at the path: sending it again cannot succeed,
+            # so say why and stop.
+            name = record.payload.get('name') or record.payload.get('uri')
+            log.warning(f'Artifact {name!r} was not recorded: {e}')
+            store.mark_abandoned([record.id], str(e))
+            abandoned_ids.append(record.id)
+        except Exception as e:
+            log.warning(f'Failed to upload artifact: {e}')
+            failed_ids.append(record.id)
             error_msg = str(e)
 
     # Update status
@@ -948,13 +1038,27 @@ def _flush_remaining(
     min_batch_time = 2.0
 
     def get_total_pending() -> int:
-        return store.get_pending_count() + store.get_pending_file_count()
+        # FAILED rows still eligible for a retry are owed too: without them a
+        # pass that fails would end in a success report.
+        return (
+            store.get_pending_count()
+            + store.get_failed_count(max_retries=max_retries)
+            + store.get_pending_file_count()
+        )
 
     def report_final_state(message: str) -> None:
         """Honest exit report: never claim success while payloads are owed."""
-        pending = get_total_pending()
+        # Every failed row, including those out of retries: still not sent.
+        pending = (
+            store.get_pending_count()
+            + store.get_failed_count()
+            + store.get_pending_file_count()
+        )
         abandoned = store.get_abandoned_files()
-        if pending == 0 and not abandoned:
+        abandoned_records = store.get_abandoned_records()
+        if abandoned_records:
+            log.error(_abandoned_records_message(abandoned_records, store.db_path))
+        if pending == 0 and not abandoned and not abandoned_records:
             log.info(message)
             return
         if pending:
@@ -1065,10 +1169,28 @@ def retry_sync(
         pending_files = store.get_pending_file_count()
         total = pending_records + pending_files
 
+        def owed(retryable_only: bool = True) -> int:
+            # Retry loops stop once no row can be retried; the result counts
+            # every failed row, including those out of retries.
+            failed = store.get_failed_count(
+                max_retries=max_retries if retryable_only else None
+            )
+            return store.get_pending_count() + failed + store.get_pending_file_count()
+
+        def none_abandoned() -> bool:
+            # Abandoned artifact records cannot be retried, but they are lost
+            # lineage: never report the database as fully synced.
+            abandoned = store.get_abandoned_records()
+            if abandoned:
+                log.error(_abandoned_records_message(abandoned, store.db_path))
+                if verbose:
+                    print(f'{len(abandoned)} artifact record(s) were abandoned.')
+            return not abandoned
+
         if total == 0:
             if verbose:
                 print('No pending records to sync.')
-            return True
+            return none_abandoned()
 
         if verbose:
             if reset_count:
@@ -1085,14 +1207,14 @@ def retry_sync(
         while True:
             elapsed = time.time() - start
             if elapsed >= timeout:
-                remaining = store.get_pending_count() + store.get_pending_file_count()
+                remaining = owed(retryable_only=False)
                 if verbose:
                     print(
                         f'Timeout after {timeout:.0f}s. '
                         f'Synced {total_synced}, '
                         f'{remaining} remain in SQLite.'
                     )
-                return remaining == 0
+                return none_abandoned() and remaining == 0
 
             # drain=True: this is an operator-invoked recovery loop bounded by
             # `timeout` — select rows regardless of backoff recency, and keep
@@ -1109,11 +1231,20 @@ def retry_sync(
                 drain=True,
             )
             if synced == 0:
-                remaining = store.get_pending_count() + store.get_pending_file_count()
-                if remaining == 0:
+                if owed() == 0:
+                    remaining = owed(retryable_only=False)
+                    clean = none_abandoned()  # reports any before the summary
                     if verbose:
-                        print(f'All {total_synced} records synced successfully.')
-                    return True
+                        if remaining:
+                            print(
+                                f'Synced {total_synced}; {remaining} failed and '
+                                f'remain in SQLite.'
+                            )
+                        elif clean:
+                            print(f'All {total_synced} records synced successfully.')
+                        else:
+                            print(f'Synced {total_synced}; see the abandoned records.')
+                    return clean and remaining == 0
                 time.sleep(1.0)
                 continue
 
@@ -1169,6 +1300,7 @@ class _SyncUploader:
         self.url_update_tags = settings_dict.get('url_update_tags', '')
         self.url_file = settings_dict.get('url_file', '')
         self.url_console = settings_dict.get('url_message', '')
+        self.url_artifacts = settings_dict.get('url_artifacts', '')
 
         # Retry settings (normal mode)
         self.retry_max = settings_dict.get('sync_process_retry_max', 5)
@@ -1294,6 +1426,36 @@ class _SyncUploader:
             json.dumps(payload),
             headers,
         )
+
+    def upload_artifact(self, record: SyncRecord) -> None:
+        """Send an artifact version this run produced, with its entries."""
+        run_id = self._require_artifact_settings()
+        from ..artifacts.payloads import NothingAtPath, log_body
+
+        try:
+            body = log_body(run_id, record.payload)
+        except NothingAtPath as e:
+            raise _TerminalUploadError(str(e)) from e
+        self._post_artifacts('/log', body)
+
+    def upload_artifact_use(self, record: SyncRecord) -> None:
+        """Record a queued use by path or config."""
+        run_id = self._require_artifact_settings()
+        self._post_artifacts(
+            '/use', {'runId': run_id, 'target': record.payload['target']}
+        )
+
+    def _require_artifact_settings(self) -> int:
+        # Raise rather than return: a silent return would mark the record as
+        # sent. Left FAILED, it is retried once the settings are complete.
+        if not self.url_artifacts or not self.op_id:
+            raise RuntimeError('artifact URL or run id is not configured')
+        return int(self.op_id)
+
+    def _post_artifacts(self, path: str, body: Dict[str, Any]) -> None:
+        headers = self._get_headers()
+        headers['Content-Type'] = 'application/json'
+        self._post_with_retry(f'{self.url_artifacts}{path}', json.dumps(body), headers)
 
     def upload_system_batch(self, records: List[SyncRecord]) -> None:
         """Upload system metrics batch."""
