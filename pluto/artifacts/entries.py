@@ -15,6 +15,7 @@ Pluto's server never reads the user's storage; this runs in the user's process.
 
 import logging
 import os
+import stat
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -79,15 +80,27 @@ def _observe_local(root: str) -> Observation:
     if not os.path.isdir(root):
         return Observation(root, [])
     entries: List[Entry] = []
-    # An unreadable subdirectory raises (and the path is recorded unverified)
-    # rather than being skipped: a partial listing could falsely match.
-    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise):
+    # Anything that would make the listing partial raises, so the path is
+    # recorded unverified rather than as a subset that could falsely match: an
+    # unreadable subdirectory, a broken link, a directory reached twice through
+    # links (a cycle). Linked directories, such as shards on another volume,
+    # are followed.
+    seen = {os.path.realpath(root)}
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise, followlinks=True):
+        for dirname in dirnames:
+            real = os.path.realpath(os.path.join(dirpath, dirname))
+            if real in seen:
+                raise OSError(
+                    f'{os.path.join(dirpath, dirname)} links to a directory '
+                    f'already listed'
+                )
+            seen.add(real)
         dirnames.sort()
         for filename in sorted(filenames):
             if len(entries) >= MAX_ENTRIES:
                 return _too_many(root)
             path = os.path.join(dirpath, filename)
-            if os.path.isfile(path):
+            if stat.S_ISREG(os.stat(path).st_mode):  # raises for a broken link
                 entries.append(_local_entry(path))
     return Observation(root, entries)
 
@@ -151,10 +164,28 @@ def _observe_gcsfs(root: str, fs: Any, bucket_name: str, name: str) -> Observati
     if name and not name.endswith('/') and fs.isfile(path):
         return Observation(root, [_gcsfs_entry(fs.info(path))])
     entries: List[Entry] = []
-    # walk() yields one directory at a time, so a huge prefix stops at the cap
-    # instead of being listed into memory first.
-    for _dirpath, _dirs, files in fs.walk(path.rstrip('/') + '/', detail=True):
-        for info in files.values():
+    # One directory at a time with ls(), so a huge prefix stops at the cap.
+    # Not walk(): it skips listing errors unless told otherwise (and some
+    # fsspec versions drop on_error below the top), giving a partial listing.
+    # Only a missing top is "nothing there".
+    top = path.rstrip('/')
+    directories = [top]
+    while directories:
+        directory = directories.pop()
+        try:
+            listing = fs.ls(directory, detail=True)
+        except FileNotFoundError:
+            if directory == top:
+                return Observation(root, [])
+            raise
+        for info in listing:
+            item = str(info['name']).rstrip('/')
+            if info.get('type') == 'directory':
+                if item != directory:
+                    directories.append(item)
+                continue
+            if str(info['name']).endswith('/'):
+                continue  # zero-byte "directory" placeholders
             if len(entries) >= MAX_ENTRIES:
                 return _too_many(root)
             entries.append(_gcsfs_entry(info))

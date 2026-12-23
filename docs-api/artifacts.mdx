@@ -44,9 +44,9 @@ from rank 0.
 | `type` | `str` | Artifact type, e.g. `'checkpoint'` or `'dataset-mixture'`. |
 | `uri` | `Optional[Union[str, os.PathLike[str]]]` | A local file or directory, or an object path such as `'gs://bucket/ckpt-20000/'`. |
 | `config` | `Optional[ConfigSource]` | A `.yaml`/`.yml`/`.json` file or a dict, instead of `uri`. |
-| `step` | `Optional[int]` | The training step the version was produced at. |
+| `step` | `Optional[int]` | The training step the version was produced at: a non-negative integer. |
 | `aliases` | `Optional[List[str]]` | Names to point at this version, e.g. `['best']`. Each moves from whichever version had it. `latest` is automatic. |
-| `metadata` | `Optional[Dict[str, Any]]` | Free-form JSON stored with the version. |
+| `metadata` | `Optional[Dict[str, Any]]` | A dict stored with the version (at most 64 KB as JSON). NumPy and tensor scalars are stored as numbers, and a NaN or infinite value as its string, e.g. `'nan'`. |
 | `description` | `Optional[str]` | A description of the artifact. |
 
 **Returns:** `ArtifactVersion` — The version as sent. `version` and `id` are `None` because the server has not answered yet.
@@ -108,7 +108,7 @@ bytes are read once to compute it, in proportion to their size. The result is in
 | `type` | `Optional[str]` | Artifact type; required with `config`, and to register a new path. |
 | `uri` | `Optional[Union[str, os.PathLike[str]]]` | A local path or object path the run read. |
 | `config` | `Optional[ConfigSource]` | A `.yaml`/`.yml`/`.json` file or a dict the run used. |
-| `on_mismatch` | `str` | `'warn'` (default) logs a warning when the content changed or is missing; `'error'` raises `ArtifactChangedError`. |
+| `on_mismatch` | `str` | `'warn'` (default) logs a warning when the content changed or is missing; `'error'` raises `ArtifactChangedError`. If Pluto does not answer, nothing is compared: the use is queued, `verification` is `'unverified'` and, with `'error'`, a warning says the check did not run. It does not raise, so a job never depends on Pluto being up. |
 
 **Returns:** `ArtifactVersion` — The version used, with `uri`, `step`, `produced_by` and `verification`.
 

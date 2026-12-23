@@ -1,5 +1,6 @@
 import atexit
 import builtins
+import copy
 import logging
 import math
 import os
@@ -28,9 +29,14 @@ from .api import (
 )
 from .artifacts import ArtifactChangedError, ArtifactResolveError, ArtifactVersion
 from .artifacts.client import ArtifactClient, ArtifactRequestError
-from .artifacts.config import ConfigSource, config_input, sent_value
+from .artifacts.config import (
+    ConfigSource,
+    config_input,
+    metadata_input,
+    sent_value,
+)
 from .artifacts.entries import normalize_uri, observe
-from .artifacts.payloads import check_aliases, check_name, path_target
+from .artifacts.payloads import check_aliases, check_name, check_step, path_target
 from .auth import login
 from .data import Data
 from .file import Artifact, Audio, File, Image, Text, Video
@@ -1168,6 +1174,14 @@ class Op:
         # from here on, sockets may be torn down under us (atexit), so
         # retrying would hang shutdown. Before this point the same errors
         # are transient and retried.
+        # Legacy mode sends artifacts from threads (e.g. the final checkpoint
+        # hashing): let them finish while the interface still retries, bounded
+        # like the sync process's drain.
+        try:
+            self._join_artifact_threads(self.settings.sync_process_shutdown_timeout)
+        except Exception as e:
+            logger.debug(f'{tag}: waiting for artifact sends failed: {e}')
+
         if self._iface:
             self._iface.mark_shutting_down()
 
@@ -1463,10 +1477,13 @@ class Op:
             uri: A local file or directory, or an object path such as
                 ``'gs://bucket/ckpt-20000/'``.
             config: A ``.yaml``/``.yml``/``.json`` file or a dict, instead of ``uri``.
-            step: The training step the version was produced at.
+            step: The training step the version was produced at: a
+                non-negative integer.
             aliases: Names to point at this version, e.g. ``['best']``. Each
                 moves from whichever version had it. ``latest`` is automatic.
-            metadata: Free-form JSON stored with the version.
+            metadata: A dict stored with the version (at most 64 KB as JSON).
+                NumPy and tensor scalars are stored as numbers, and a NaN or
+                infinite value as its string, e.g. ``'nan'``.
             description: A description of the artifact.
 
         Returns:
@@ -1481,6 +1498,8 @@ class Op:
             raise ValueError('Pass exactly one of uri= or config=')
         check_name(name, 'name', 255)
         check_name(type, 'type', 64)
+        step = check_step(step)
+        metadata = metadata_input(metadata)
         payload: Dict[str, Any] = {
             'name': name,
             'type': type,
@@ -1501,7 +1520,7 @@ class Op:
             project=self.settings.project,
             aliases=payload['aliases'] or [],
             step=step,
-            metadata=metadata,
+            metadata=copy.deepcopy(metadata),
         )
         if self.settings.mode == 'noop':
             return pending
@@ -1578,6 +1597,10 @@ class Op:
             config: A ``.yaml``/``.yml``/``.json`` file or a dict the run used.
             on_mismatch: ``'warn'`` (default) logs a warning when the content
                 changed or is missing; ``'error'`` raises ``ArtifactChangedError``.
+                If Pluto does not answer, nothing is compared: the use is
+                queued, ``verification`` is ``'unverified'`` and, with
+                ``'error'``, a warning says the check did not run. It does not
+                raise, so a job never depends on Pluto being up.
 
         Returns:
             The version used, with ``uri``, ``step``, ``produced_by`` and
@@ -1651,7 +1674,7 @@ class Op:
             # The ref resolved, so the path is known; record the use later.
             logger.warning(f'{tag}: use of {ref!r} will be recorded later: {e}')
             self._queue_use(target)
-            return ArtifactVersion.from_server(version)
+            return self._not_checked(ArtifactVersion.from_server(version), on_mismatch)
         used = ArtifactVersion.from_server(
             result['version'], result.get('verification')
         )
@@ -1680,11 +1703,11 @@ class Op:
                 logger.warning(f'{tag}: use of {pending} was not recorded: {e}')
             else:
                 self._queue_use(target)
-            return pending
+            return self._not_checked(pending, on_mismatch)
         except Exception as e:
             logger.debug(f'{tag}: queued use of {pending}: {e}')
             self._queue_use(target)
-            return pending
+            return self._not_checked(pending, on_mismatch)
         used = ArtifactVersion.from_server(
             result['version'], result.get('verification')
         )
@@ -1712,11 +1735,38 @@ class Op:
             logger.warning(f'{tag}: artifact use was not recorded: {e}')
 
     @staticmethod
-    def _in_background(fn: Callable[..., None], *args: Any) -> None:
+    def _not_checked(version: ArtifactVersion, on_mismatch: str) -> ArtifactVersion:
+        """The server did not answer, so nothing compared the data: say so."""
+        version.verification = 'unverified'
+        version.verification_detail = {'reason': ['Pluto did not answer in time']}
+        if on_mismatch == 'error':
+            logger.warning(
+                f'{tag}: {version} was not checked (Pluto did not answer), so '
+                f"on_mismatch='error' could not stop a changed input"
+            )
+        return version
+
+    def _in_background(self, fn: Callable[..., None], *args: Any) -> None:
         thread = threading.Thread(
             target=fn, args=args, daemon=True, name='pluto-artifacts'
         )
         thread.start()
+        # Kept so teardown can let a send finish rather than exit under it.
+        threads = [t for t in getattr(self, '_artifact_threads', []) if t.is_alive()]
+        threads.append(thread)
+        self._artifact_threads = threads
+
+    def _join_artifact_threads(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        unsent = 0
+        for thread in getattr(self, '_artifact_threads', []):
+            thread.join(max(0.0, deadline - time.monotonic()))
+            unsent += thread.is_alive()
+        if unsent:
+            logger.warning(
+                f'{tag}: {unsent} artifact record(s) were still being sent at '
+                f'shutdown and may not appear on the server'
+            )
 
     def _check_verification(self, version: ArtifactVersion, on_mismatch: str) -> None:
         if version.verification not in ('changed', 'missing'):

@@ -172,36 +172,76 @@ def test_gcs_without_any_client_is_path_only():
     assert 'google-cloud-storage or gcsfs' in seen.note
 
 
-def _gcsfs(monkeypatch, directories):
+def _gcsfs(monkeypatch, tree):
+    """A fake gcsfs whose ls() returns tree[path], or raises it if an exception."""
     fs = MagicMock()
     fs.isfile.return_value = False
-    fs.walk.side_effect = lambda path, detail: iter(directories)
+    listed: List[str] = []
+
+    def ls(path, detail):
+        listed.append(path)
+        result = tree.get(path, FileNotFoundError(path))
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    fs.ls.side_effect = ls
     monkeypatch.setitem(
         sys.modules, 'gcsfs', types.SimpleNamespace(GCSFileSystem=lambda: fs)
     )
-    return fs
+    return listed
+
+
+def _obj(name, size=1, **extra):
+    return {'name': name, 'size': size, 'type': 'file', **extra}
+
+
+def _dir(name):
+    return {'name': name, 'size': 0, 'type': 'directory'}
 
 
 def test_gcs_through_gcsfs(monkeypatch):
-    a = {'name': 'b/ckpt/a', 'size': 11, 'crc32c': HELLO_CRC, 'type': 'file'}
-    _gcsfs(monkeypatch, [('b/ckpt', {'sub': {}}, {'b/ckpt/a': a})])
+    a = _obj('b/ckpt/a', 11, crc32c=HELLO_CRC)
+    _gcsfs(
+        monkeypatch,
+        {
+            'b/ckpt': [_obj('b/ckpt/'), a, _dir('b/ckpt/sub')],  # with a placeholder
+            'b/ckpt/sub': [_obj('b/ckpt/sub/c', 2)],
+        },
+    )
     seen = observe('gs://b/ckpt/')
-    assert seen.entries == [{'uri': 'gs://b/ckpt/a', 'size': 11, 'crc32c': HELLO_CRC}]
+    assert seen.entries == [
+        {'uri': 'gs://b/ckpt/a', 'size': 11, 'crc32c': HELLO_CRC},
+        {'uri': 'gs://b/ckpt/sub/c', 'size': 2},
+    ]
+
+
+def test_gcsfs_missing_prefix_is_empty_but_a_failing_subdirectory_is_unverified(
+    monkeypatch,
+):
+    _gcsfs(monkeypatch, {})
+    assert observe('gs://b/nothing/').entries == []
+
+    _gcsfs(
+        monkeypatch,
+        {
+            'b/ckpt': [_obj('b/ckpt/a'), _dir('b/ckpt/sub')],
+            'b/ckpt/sub': PermissionError('403 sub'),
+        },
+    )
+    seen = observe('gs://b/ckpt/')
+    assert seen.entries is None  # not the partial listing [a]
+    assert '403 sub' in seen.note
 
 
 def test_gcsfs_stops_listing_at_the_cap(monkeypatch):
     monkeypatch.setattr(entries_mod, 'MAX_ENTRIES', 2)
-    pulled: List[int] = []
-
-    def directories():
-        for i in range(100):
-            pulled.append(i)
-            name = f'b/ckpt/{i}'
-            yield ('b/ckpt', {}, {name: {'name': name, 'size': 1}})
-
-    _gcsfs(monkeypatch, directories())
+    tree: Dict[str, Any] = {'b/ckpt': [_dir(f'b/ckpt/{i}') for i in range(100)]}
+    for i in range(100):
+        tree[f'b/ckpt/{i}'] = [_obj(f'b/ckpt/{i}/x')]
+    listed = _gcsfs(monkeypatch, tree)
     assert observe('gs://b/ckpt/').entries is None
-    assert len(pulled) == 3  # stopped one past the cap, not after listing all 100
+    assert len(listed) == 4  # the top and three directories, not all 101
 
 
 def test_config_input_from_dict_yaml_and_json(tmp_path):
@@ -584,7 +624,7 @@ def test_an_empty_uri_is_rejected_not_read_as_the_working_directory():
 def test_an_unreadable_subdirectory_makes_the_path_unverified(tmp_path, monkeypatch):
     (tmp_path / 'ok.bin').write_bytes(b'x')
 
-    def walk(root, onerror=None):
+    def walk(root, onerror=None, **kwargs):
         yield str(tmp_path), [], ['ok.bin']
         onerror(PermissionError('denied: sub'))
 
@@ -666,7 +706,7 @@ def test_server_errors_keep_their_specific_reason():
 def test_without_a_sync_process_log_and_use_go_through_a_thread(monkeypatch):
     threads: List[Any] = []
     monkeypatch.setattr(
-        Op, '_in_background', staticmethod(lambda fn, *a: threads.append((fn, a)))
+        Op, '_in_background', lambda self, fn, *a: threads.append((fn, a))
     )
     sent: List[Any] = []
 
@@ -732,3 +772,111 @@ def test_unsent_artifacts_keep_the_run_from_being_marked_synced(tmp_path, caplog
     with caplog.at_level(logging.WARNING):
         assert manager._report_unsent_artifacts()
     assert 'not sent yet' in caplog.text and 'pluto sync' in caplog.text
+
+
+# ------------------------------------------------- second review (ae74ba1)
+
+
+def test_numpy_scalars_are_numbers_and_numpy_nan_is_still_rejected():
+    np = pytest.importorskip('numpy')
+    assert json.loads(
+        config_input({'seed': np.int64(1), 'lr': np.float32(0.5)})['text']
+    ) == {
+        'lr': 0.5,
+        'seed': 1,
+    }
+    with pytest.raises(ValueError, match='NaN or Infinity'):
+        config_input({'lr': np.float32('nan')})
+
+
+def test_metadata_and_step_are_queued_as_plain_json():
+    np = pytest.importorskip('numpy')
+    sync = MagicMock()
+    run = _run(sync_manager=sync)
+    metadata = {'loss': np.float32(0.25), 'val': float('nan'), 'tags': ('a',)}
+    pending = run.log_artifact(
+        'ckpt', 'checkpoint', uri='gs://b/ckpt/', step=np.int64(100), metadata=metadata
+    )
+    payload = sync.enqueue_artifact.call_args.args[0]
+    json.dumps(payload, allow_nan=False)  # what store.enqueue does, minus NaN
+    assert payload['step'] == 100 and isinstance(payload['step'], int)
+    assert payload['metadata'] == {'loss': 0.25, 'val': 'nan', 'tags': ['a']}
+    metadata['loss'] = 1.0
+    pending.metadata['val'] = 'changed'
+    assert payload['metadata']['val'] == 'nan'  # independent of both
+
+
+def test_bad_step_and_metadata_fail_at_the_call():
+    run = _run(sync_manager=MagicMock())
+    for step in (-1, 1.5, '10', True):
+        with pytest.raises(ValueError, match='step'):
+            run.log_artifact('ckpt', 'checkpoint', uri='/x', step=step)
+    with pytest.raises(ValueError, match='metadata'):
+        run.log_artifact('ckpt', 'checkpoint', uri='/x', metadata=['not', 'a dict'])
+    with pytest.raises(ValueError, match='64 KB'):
+        run.log_artifact('ckpt', 'checkpoint', uri='/x', metadata={'x': 'y' * 70_000})
+
+
+def test_linked_directories_are_followed_and_cycles_make_it_unverified(tmp_path):
+    shards = tmp_path / 'volume' / 'shards'
+    shards.mkdir(parents=True)
+    (shards / 's0.bin').write_bytes(b'hello world')
+    ds = tmp_path / 'ds'
+    ds.mkdir()
+    (ds / 'index.json').write_bytes(b'{}')
+    os.symlink(shards, ds / 'shards')
+    uris = [e['uri'] for e in observe(str(ds)).entries]
+    assert uris == [str(ds / 'index.json'), str(ds / 'shards' / 's0.bin')]
+
+    os.symlink(ds, ds / 'loop')
+    seen = observe(str(ds))
+    assert seen.entries is None and 'already listed' in seen.note
+
+
+def test_a_broken_link_makes_the_path_unverified(tmp_path):
+    (tmp_path / 'a.bin').write_bytes(b'x')
+    os.symlink(tmp_path / 'gone.bin', tmp_path / 'b.bin')
+    assert observe(str(tmp_path)).entries is None
+
+
+def test_a_use_pluto_did_not_answer_is_reported_unverified(caplog):
+    def down(request):
+        raise httpx.ConnectError('down', request=request)
+
+    run = _run(down, sync_manager=MagicMock())
+    with caplog.at_level(logging.WARNING):
+        used = run.use_artifact(uri='gs://b/in/', on_mismatch='error')
+    assert used.verification == 'unverified'
+    assert "on_mismatch='error' could not stop" in caplog.text
+
+    def resolve_only(request):
+        if request.url.path.endswith('/resolve'):
+            return httpx.Response(200, json={'version': VERSION})
+        return httpx.Response(503)
+
+    used = _run(resolve_only, sync_manager=MagicMock()).use_artifact('llama-sft:best')
+    assert used.version == VERSION['version'] and used.verification == 'unverified'
+
+
+def test_teardown_waits_for_legacy_artifact_sends(caplog):
+    import threading
+
+    run = _run()
+    release = threading.Event()
+    done: List[bool] = []
+
+    def send():
+        release.wait(5)
+        done.append(True)
+
+    run._in_background(send)
+    threading.Timer(0.2, release.set).start()
+    run._join_artifact_threads(timeout=5)
+    assert done == [True]
+
+    stuck = threading.Event()
+    run._in_background(stuck.wait, 5)
+    with caplog.at_level(logging.WARNING):
+        run._join_artifact_threads(timeout=0.1)
+    assert '1 artifact record(s) were still being sent' in caplog.text
+    stuck.set()

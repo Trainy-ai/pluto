@@ -5,13 +5,15 @@ equivalent, reordered keys or comments all give the same version.
 """
 
 import json
+import math
 import os
-from typing import Any, Dict, Mapping, Union
+from typing import Any, Dict, Mapping, Optional, Union
 
 from ..util import config_json_default, to_native_config
 
-# The server's limit (MAX_CONFIG_BYTES).
+# The server's limits (MAX_CONFIG_BYTES, MAX_METADATA_BYTES).
 MAX_CONFIG_BYTES = 1024 * 1024
+MAX_METADATA_BYTES = 64 * 1024
 
 ConfigSource = Union[str, 'os.PathLike[str]', Mapping[str, Any]]
 
@@ -50,12 +52,38 @@ def config_input(config: ConfigSource) -> Dict[str, str]:
     return {'format': fmt, 'text': text}
 
 
-def _plain(value: Any) -> Any:
-    """Any mapping (not only dict) becomes a dict: sent as JSON, not as its repr."""
+def metadata_input(metadata: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """``metadata=`` as plain JSON: a copy, safe to queue and to return.
+
+    NumPy and tensor scalars become numbers. A non-finite float, such as a NaN
+    loss, becomes its string (``'nan'``): metadata only describes the version,
+    so it should not stop the checkpoint from being recorded.
+    """
+    if metadata is None:
+        return None
+    if not isinstance(metadata, Mapping):
+        raise ValueError(f'metadata= must be a dict, got {type(metadata).__name__}')
+    text = json.dumps(
+        _plain(to_native_config(metadata), finite_only=False),
+        allow_nan=False,
+        default=config_json_default,
+    )
+    if len(text.encode('utf-8')) > MAX_METADATA_BYTES:
+        raise ValueError('metadata= is larger than 64 KB')
+    return json.loads(text)
+
+
+def _plain(value: Any, finite_only: bool = True) -> Any:
+    """JSON-native values: any mapping (not only dict) becomes a dict, sent as
+    JSON rather than its repr, and a NumPy or tensor scalar becomes a number."""
     if isinstance(value, Mapping):
-        return {str(k): _plain(v) for k, v in value.items()}
+        return {str(k): _plain(v, finite_only) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_plain(v) for v in value]
+        return [_plain(v, finite_only) for v in value]
+    if getattr(value, 'ndim', None) == 0 and callable(getattr(value, 'item', None)):
+        value = value.item()
+    if not finite_only and isinstance(value, float) and not math.isfinite(value):
+        return str(value)
     return value
 
 

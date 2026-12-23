@@ -243,7 +243,16 @@ storage: Pluto keeps the path and a CRC32C per object. Server side:
   depend on Pluto being up. A permanent 4xx (e.g. an unregistered path) is a warning,
   not queued. `on_mismatch='error'` raises `ArtifactChangedError` on a CHANGED/MISSING
   result. The check runs before the call returns: a metadata read for GCS, a full read
-  of local files.
+  of local files. If the request fails, nothing was compared: the returned version is
+  `verification='unverified'` (`Op._not_checked`), with a warning under `'error'`; it
+  does not raise.
+- **Legacy-mode threads** are kept in `Op._artifact_threads` and joined (bounded by
+  `sync_process_shutdown_timeout`) in `_teardown` before the interface switches to
+  give-up-fast, so a final checkpoint logged just before `finish()` is still sent.
+- **Inputs are made JSON-native at the call** (`config.metadata_input`, `check_step`):
+  NumPy/tensor scalars become numbers; NaN in `config=` raises, NaN in `metadata=`
+  becomes `'nan'`. Local scans follow linked directories (raising on a cycle) and
+  gcsfs lists with `ls()` so a listing error makes the path unverified, not partial.
 - **Permanent 4xx** (bad name, a name already used with another type) and "nothing at
   the path" are terminal: the record is `ABANDONED` with a warning
   (`SyncStore.mark_abandoned`), not retried forever. A persistent 401 is still retried.

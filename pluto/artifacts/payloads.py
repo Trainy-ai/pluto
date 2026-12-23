@@ -3,6 +3,7 @@
 Shared by the training process and the sync process.
 """
 
+import operator
 import re
 from typing import Any, Dict, List, Optional
 
@@ -31,6 +32,19 @@ def check_name(value: str, what: str, max_length: int) -> None:
             f"{what} must be 1-{max_length} letters, digits, '.', '_' or '-', "
             f'starting with a letter or digit; got {value!r}'
         )
+
+
+def check_step(step: Any) -> Optional[int]:
+    """A non-negative integer, including a NumPy or tensor integer, as an int."""
+    if step is None:
+        return None
+    try:
+        value = None if isinstance(step, bool) else operator.index(step)
+    except TypeError:
+        value = None
+    if value is None or value < 0:
+        raise ValueError(f'step must be a non-negative integer, got {step!r}')
+    return int(value)
 
 
 def check_aliases(aliases: Optional[List[str]]) -> List[str]:
