@@ -144,6 +144,10 @@ class RecordType(IntEnum):
     TAGS = 4
     SYSTEM = 5
     CONSOLE = 6  # stdout/stderr logs
+    ARTIFACT = 7  # run.log_artifact: a version this run produced
+    ARTIFACT_USE = (
+        8  # run.use_artifact by path or config, queued when the server was unreachable
+    )
 
 
 @dataclass
@@ -598,6 +602,34 @@ class SyncStore:
                 UPDATE sync_queue
                 SET status = ?,
                     retry_count = retry_count + 1,
+                    error_message = ?
+                WHERE id IN ({placeholders})
+                """,
+                params,
+            )
+
+    @_retry_on_locked
+    def mark_abandoned(
+        self,
+        record_ids: List[int],
+        error_message: str,
+    ) -> None:
+        """Permanently abandon queue records (terminal, classified failures only).
+
+        Reserved for errors that retrying can never fix, such as a non-retryable
+        4xx. Transient failures must use mark_failed instead.
+        """
+        if not record_ids:
+            return
+
+        with self._lock:
+            placeholders = ','.join('?' * len(record_ids))
+            params: List[Any] = [int(SyncStatus.ABANDONED), error_message]
+            params.extend(record_ids)
+            self.conn.execute(
+                f"""
+                UPDATE sync_queue
+                SET status = ?,
                     error_message = ?
                 WHERE id IN ({placeholders})
                 """,

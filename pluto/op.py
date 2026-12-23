@@ -26,6 +26,11 @@ from .api import (
     make_compat_trigger_v1,
     make_compat_webhook_v1,
 )
+from .artifacts import ArtifactChangedError, ArtifactResolveError, ArtifactVersion
+from .artifacts.client import ArtifactClient, ArtifactRequestError
+from .artifacts.config import ConfigSource, config_input
+from .artifacts.entries import normalize_uri, observe
+from .artifacts.payloads import check_aliases, check_name, path_target
 from .auth import login
 from .data import Data
 from .file import Artifact, Audio, File, Image, Text, Video
@@ -628,6 +633,7 @@ class Op:
             'url_data': self.settings.url_data,  # For structured data
             'url_update_config': self.settings.url_update_config,
             'url_update_tags': self.settings.url_update_tags,
+            'url_artifacts': self.settings.url_artifacts,
             'url_file': self.settings.url_file,  # For file uploads
             'url_message': self.settings.url_message,  # For console logs
             'x_log_level': self.settings.x_log_level,
@@ -1418,6 +1424,285 @@ class Op:
                 self._iface._update_config(config)
             except Exception as e:
                 logger.debug(f'{tag}: failed to sync config to server: {e}')
+
+    # Seconds a use by path or config waits for the server before it is queued.
+    _ARTIFACT_USE_TIMEOUT_S = 1.0
+
+    def log_artifact(
+        self,
+        name: str,
+        type: str,
+        *,
+        uri: Optional[Union[str, 'os.PathLike[str]']] = None,
+        config: Optional[ConfigSource] = None,
+        step: Optional[int] = None,
+        aliases: Optional[List[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        description: Optional[str] = None,
+    ) -> ArtifactVersion:
+        """
+        Record a path or a config this run produced, as a new artifact version.
+
+        The files stay where they are: Pluto records the path and a CRC32C for
+        each object, so a later run can tell whether the path still holds the
+        same bytes. The checksum comes from local bytes, or from GCS object
+        metadata through a storage client the job already has
+        (``google-cloud-storage`` or ``gcsfs``); without one the version is
+        recorded by path only. Identical content reuses the existing version.
+
+        This does not block training: the sync process reads the checksums and
+        sends the version in the background. Call it after the checkpoint write
+        has finished (from the completion callback with async checkpointing).
+        In distributed training, call it from rank 0.
+
+        Args:
+            name: Artifact name, e.g. ``'llama-sft'``.
+            type: Artifact type, e.g. ``'checkpoint'`` or ``'dataset-mixture'``.
+            uri: A local file or directory, or an object path such as
+                ``'gs://bucket/ckpt-20000/'``.
+            config: A ``.yaml``/``.yml``/``.json`` file or a dict, instead of ``uri``.
+            step: The training step the version was produced at.
+            aliases: Names to point at this version, e.g. ``['best']``. Each
+                moves from whichever version had it. ``latest`` is automatic.
+            metadata: Free-form JSON stored with the version.
+            description: A description of the artifact.
+
+        Returns:
+            The version as sent. ``version`` and ``id`` are ``None`` because the
+            server has not answered yet.
+
+        Example:
+            run.log_artifact('llama-sft', type='checkpoint', uri=path, step=step)
+            run.log_artifact('pretrain-mix', type='dataset-mixture', config='mix.yaml')
+        """
+        if (uri is None) == (config is None):
+            raise ValueError('Pass exactly one of uri= or config=')
+        check_name(name, 'name', 255)
+        check_name(type, 'type', 64)
+        payload: Dict[str, Any] = {
+            'name': name,
+            'type': type,
+            'step': step,
+            'aliases': check_aliases(aliases) or None,
+            'metadata': metadata,
+            'description': description,
+        }
+        if uri is not None:
+            payload['uri'] = normalize_uri(os.fspath(uri))
+        else:
+            payload['config'] = config_input(config)  # type: ignore[arg-type]
+        pending = ArtifactVersion(
+            name=name,
+            type=type,
+            uri=payload.get('uri'),
+            config=config if isinstance(config, Mapping) else None,
+            project=self.settings.project,
+            aliases=payload['aliases'] or [],
+            step=step,
+            metadata=metadata,
+        )
+        if self.settings.mode == 'noop':
+            return pending
+
+        if self._sync_manager is not None:
+            self._sync_manager.enqueue_artifact(payload, int(time.time() * 1000))
+        else:
+            # No sync process (legacy mode): read the checksums and send now.
+            self._log_artifact_now(payload)
+        return pending
+
+    def _log_artifact_now(self, payload: Dict[str, Any]) -> None:
+        from .artifacts.payloads import log_body
+
+        client = self._artifact_client()
+        if client is None or self.settings._op_id is None:
+            return
+        try:
+            client.log(log_body(self.settings._op_id, payload))
+        except Exception as e:
+            logger.warning(f'{tag}: artifact {payload["name"]!r} was not recorded: {e}')
+
+    def use_artifact(
+        self,
+        ref: Optional[str] = None,
+        *,
+        type: Optional[str] = None,
+        uri: Optional[Union[str, 'os.PathLike[str]']] = None,
+        config: Optional[ConfigSource] = None,
+        on_mismatch: str = 'warn',
+    ) -> ArtifactVersion:
+        """
+        Record that this run used an artifact, and check it has not changed.
+
+        Three forms:
+
+        - ``use_artifact('llama-sft:best')``: resolve a version by name and
+          alias (``name``, ``name:alias``, ``name:v3``, ``project/name:alias``).
+          This waits for one request, since it has to return the path, and
+          raises ``ArtifactResolveError`` if Pluto is unreachable.
+        - ``use_artifact(uri=path)``: a path the job already knows. Matched to
+          the version logged there; pass ``ref`` (as the name) and ``type`` to
+          register it if nothing was logged there.
+        - ``use_artifact('pretrain-mix', type='dataset-mixture', config='mix.yaml')``:
+          a config input. Registered as a version if its content is new.
+
+        The path forms make one quick attempt to record the use and queue it
+        otherwise, so a job that knows its paths never depends on Pluto being
+        up.
+
+        Checking: the current CRC32C at the version's path (from local bytes or
+        GCS metadata) is compared with what was logged. The result is in
+        ``.verification``: ``'matched'``, ``'changed'``, ``'missing'`` or
+        ``'unverified'`` (logged without checksums, or nothing to compare).
+
+        Args:
+            ref: ``name[:alias|:vN]``, optionally ``project/`` first; the name
+                when ``uri`` or ``config`` is given.
+            type: Artifact type; required with ``config``, and to register a
+                new path.
+            uri: A local path or object path the run read.
+            config: A ``.yaml``/``.yml``/``.json`` file or a dict the run used.
+            on_mismatch: ``'warn'`` (default) logs a warning when the content
+                changed or is missing; ``'error'`` raises ``ArtifactChangedError``.
+
+        Returns:
+            The version used, with ``uri``, ``step``, ``produced_by`` and
+            ``verification``.
+
+        Example:
+            ckpt = run.use_artifact('llama-sft:best')
+            model = load_model(ckpt.uri)
+        """
+        if on_mismatch not in ('warn', 'error'):
+            raise ValueError("on_mismatch must be 'warn' or 'error'")
+        if uri is not None and config is not None:
+            raise ValueError('Pass at most one of uri= or config=')
+        if config is not None:
+            if ref is None or type is None:
+                raise ValueError('use_artifact(config=...) needs a name and type=')
+            check_name(ref, 'name', 255)
+            check_name(type, 'type', 64)
+            target: Dict[str, Any] = {
+                'name': ref,
+                'type': type,
+                'config': config_input(config),
+            }
+            pending = ArtifactVersion(
+                name=ref,
+                type=type,
+                config=config if isinstance(config, Mapping) else None,
+                project=self.settings.project,
+            )
+            return self._use_soon(target, pending, on_mismatch)
+        if uri is not None:
+            if ref is not None:
+                check_name(ref, 'name', 255)
+            if type is not None:
+                check_name(type, 'type', 64)
+            seen = observe(os.fspath(uri))
+            if seen.entries == []:
+                logger.warning(f'{tag}: use_artifact: nothing found at {seen.root_uri}')
+            target = path_target(seen.root_uri, seen.entries, ref, type)
+            pending = ArtifactVersion(
+                name=ref, type=type, uri=seen.root_uri, project=self.settings.project
+            )
+            return self._use_soon(target, pending, on_mismatch)
+        if ref is None:
+            raise ValueError('Pass a ref like "name:alias", or uri= or config=')
+        return self._use_ref(ref, on_mismatch)
+
+    def _use_ref(self, ref: str, on_mismatch: str) -> ArtifactVersion:
+        client = self._artifact_client()
+        if client is None or self.settings._op_id is None:
+            raise ArtifactResolveError(
+                f'cannot resolve {ref!r}: this run is not connected to Pluto'
+            )
+        try:
+            version = client.resolve(self.settings.project, ref)
+        except ArtifactRequestError as e:
+            raise ArtifactResolveError(f'cannot resolve {ref!r}: {e}') from e
+        except Exception as e:
+            raise ArtifactResolveError(
+                f'cannot resolve {ref!r}: Pluto is unreachable ({e})'
+            ) from e
+
+        target: Dict[str, Any] = {'versionId': version['id']}
+        if version.get('rootUri'):
+            seen = observe(version['rootUri'])
+            if seen.entries is not None:
+                target['observed'] = seen.entries
+        try:
+            result = client.use(self.settings._op_id, target)
+        except Exception as e:
+            # The ref resolved, so the path is known; record the use later.
+            logger.warning(f'{tag}: use of {ref!r} will be recorded later: {e}')
+            self._queue_use(target)
+            return ArtifactVersion.from_server(version)
+        used = ArtifactVersion.from_server(
+            result['version'], result.get('verification')
+        )
+        self._check_verification(used, on_mismatch)
+        return used
+
+    def _use_soon(
+        self,
+        target: Dict[str, Any],
+        pending: ArtifactVersion,
+        on_mismatch: str,
+    ) -> ArtifactVersion:
+        """Record a use by path or config now if the server answers fast, else queue."""
+        if self.settings.mode == 'noop':
+            return pending
+        client = self._artifact_client()
+        if client is None or self.settings._op_id is None:
+            self._queue_use(target)
+            return pending
+        try:
+            result = client.use(
+                self.settings._op_id, target, timeout=self._ARTIFACT_USE_TIMEOUT_S
+            )
+        except ArtifactRequestError as e:
+            if e.permanent:
+                logger.warning(f'{tag}: use of {pending} was not recorded: {e}')
+            else:
+                self._queue_use(target)
+            return pending
+        except Exception as e:
+            logger.debug(f'{tag}: queued use of {pending}: {e}')
+            self._queue_use(target)
+            return pending
+        used = ArtifactVersion.from_server(
+            result['version'], result.get('verification')
+        )
+        self._check_verification(used, on_mismatch)
+        return used
+
+    def _queue_use(self, target: Dict[str, Any]) -> None:
+        if self._sync_manager is not None:
+            self._sync_manager.enqueue_artifact_use(
+                {'target': target}, int(time.time() * 1000)
+            )
+
+    def _check_verification(self, version: ArtifactVersion, on_mismatch: str) -> None:
+        if version.verification not in ('changed', 'missing'):
+            return
+        detail = version.verification_detail or {}
+        changed = ', '.join(
+            (detail.get('changed') or []) + (detail.get('removed') or [])[:5]
+        )
+        message = f'{version} has {version.verification} since it was logged' + (
+            f': {changed}' if changed else ''
+        )
+        if on_mismatch == 'error':
+            raise ArtifactChangedError(message, version)
+        logger.warning(f'{tag}: {message}')
+
+    def _artifact_client(self) -> Optional[ArtifactClient]:
+        if self._iface is None:
+            return None
+        return ArtifactClient(
+            self._iface.client_api, self.settings.url_api, self._iface.headers
+        )
 
     @property
     def resumed(self) -> bool:

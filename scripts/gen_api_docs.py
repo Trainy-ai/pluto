@@ -100,6 +100,23 @@ PAGES: List[Page] = [
         ],
     ),
     Page(
+        slug='artifacts',
+        title='Artifacts & lineage',
+        group='Core',
+        intro=(
+            'Record the paths and configs a run used and produced. Files stay '
+            'in your storage; Pluto keeps each path with a CRC32C per object '
+            'and draws the lineage between runs.'
+        ),
+        symbols=[
+            'op.Op.log_artifact',
+            'op.Op.use_artifact',
+            'artifacts.version.ArtifactVersion',
+            'artifacts.version.ArtifactChangedError',
+            'artifacts.version.ArtifactResolveError',
+        ],
+    ),
+    Page(
         slug='data',
         title='Structured data',
         group='Data types',

@@ -359,6 +359,28 @@ class SyncProcessManager:
             timestamp_ms=timestamp_ms,
         )
 
+    def enqueue_artifact(self, payload: Dict[str, Any], timestamp_ms: int) -> None:
+        """Enqueue an artifact version this run produced (run.log_artifact).
+
+        The sync process collects the entries (CRC32C from local bytes or GCS
+        metadata) when it sends it, so the training process never waits on that.
+        """
+        self.store.enqueue(
+            run_id=self.run_id,
+            record_type=RecordType.ARTIFACT,
+            payload=payload,
+            timestamp_ms=timestamp_ms,
+        )
+
+    def enqueue_artifact_use(self, payload: Dict[str, Any], timestamp_ms: int) -> None:
+        """Enqueue a use by path or config that could not be recorded right away."""
+        self.store.enqueue(
+            run_id=self.run_id,
+            record_type=RecordType.ARTIFACT_USE,
+            payload=payload,
+            timestamp_ms=timestamp_ms,
+        )
+
     def enqueue_data(
         self,
         log_name: str,
@@ -769,6 +791,7 @@ def _sync_records_batch(
     system_records: List[SyncRecord] = []
     data_records: List[SyncRecord] = []
     console_records: List[SyncRecord] = []
+    artifact_records: List[SyncRecord] = []
 
     for record in records:
         if record.record_type == RecordType.METRIC:
@@ -783,6 +806,8 @@ def _sync_records_batch(
             data_records.append(record)
         elif record.record_type == RecordType.CONSOLE:
             console_records.append(record)
+        elif record.record_type in (RecordType.ARTIFACT, RecordType.ARTIFACT_USE):
+            artifact_records.append(record)
 
     success_ids: List[int] = []
     failed_ids: List[int] = []
@@ -846,6 +871,33 @@ def _sync_records_batch(
         except Exception as e:
             log.warning(f'Failed to upload console logs: {e}')
             failed_ids.extend(r.id for r in console_records)
+            error_msg = str(e)
+
+    # Upload artifact logs and queued uses, one request each
+    abandoned_ids: List[int] = []
+    for record in artifact_records:
+        try:
+            if record.record_type == RecordType.ARTIFACT:
+                uploader.upload_artifact(record)
+            else:
+                uploader.upload_artifact_use(record)
+            success_ids.append(record.id)
+        except PlutoAuthError as e:
+            # The key is bad, which a fix on the user's side can still change.
+            log.warning(f'Failed to upload artifact: {e}')
+            failed_ids.append(record.id)
+            error_msg = str(e)
+        except (PlutoRequestError, _TerminalUploadError) as e:
+            # A permanent 4xx (e.g. the name is already used with another
+            # type) or nothing at the path: sending it again cannot succeed,
+            # so say why and stop.
+            name = record.payload.get('name') or record.payload.get('uri')
+            log.warning(f'Artifact {name!r} was not recorded: {e}')
+            store.mark_abandoned([record.id], str(e))
+            abandoned_ids.append(record.id)
+        except Exception as e:
+            log.warning(f'Failed to upload artifact: {e}')
+            failed_ids.append(record.id)
             error_msg = str(e)
 
     # Update status
@@ -1169,6 +1221,7 @@ class _SyncUploader:
         self.url_update_tags = settings_dict.get('url_update_tags', '')
         self.url_file = settings_dict.get('url_file', '')
         self.url_console = settings_dict.get('url_message', '')
+        self.url_artifacts = settings_dict.get('url_artifacts', '')
 
         # Retry settings (normal mode)
         self.retry_max = settings_dict.get('sync_process_retry_max', 5)
@@ -1294,6 +1347,31 @@ class _SyncUploader:
             json.dumps(payload),
             headers,
         )
+
+    def upload_artifact(self, record: SyncRecord) -> None:
+        """Send an artifact version this run produced, with its entries."""
+        if not self.url_artifacts or not self.op_id:
+            return
+        from ..artifacts.payloads import NothingAtPath, log_body
+
+        try:
+            body = log_body(self.op_id, record.payload)
+        except NothingAtPath as e:
+            raise _TerminalUploadError(str(e)) from e
+        self._post_artifacts('/log', body)
+
+    def upload_artifact_use(self, record: SyncRecord) -> None:
+        """Record a queued use by path or config."""
+        if not self.url_artifacts or not self.op_id:
+            return
+        self._post_artifacts(
+            '/use', {'runId': self.op_id, 'target': record.payload['target']}
+        )
+
+    def _post_artifacts(self, path: str, body: Dict[str, Any]) -> None:
+        headers = self._get_headers()
+        headers['Content-Type'] = 'application/json'
+        self._post_with_retry(f'{self.url_artifacts}{path}', json.dumps(body), headers)
 
     def upload_system_batch(self, records: List[SyncRecord]) -> None:
         """Upload system metrics batch."""

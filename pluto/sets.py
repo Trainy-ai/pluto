@@ -157,6 +157,7 @@ class Settings:
         self.url_graph = f'{self.url_api}/api/runs/modelGraph/create'
         self.url_update_tags = f'{self.url_api}/api/runs/tags/update'
         self.url_update_config = f'{self.url_api}/api/runs/config/update'
+        self.url_artifacts = f'{self.url_api}/api/artifacts'
         self.url_num = f'{self.url_ingest}/ingest/metrics'
         self.url_data = f'{self.url_ingest}/ingest/data'
         self.url_file = f'{self.url_ingest}/files'

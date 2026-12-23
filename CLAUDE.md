@@ -218,6 +218,35 @@ run.remove_tags(["deprecated", "archived"])
   - Neptune compat layer uses native tags API
   - Both `add_tags()` and `remove_tags()` work seamlessly
 
+### Artifact lineage
+
+`run.log_artifact(name, type, uri=… | config=…)` and `run.use_artifact(ref | uri= | config=)`
+record which paths and configs a run produced and used. The files stay in the user's
+storage: Pluto keeps the path and a CRC32C per object. Server side:
+`Trainy-ai/server-private` `/api/artifacts/*` (`web/server/routes/artifacts-openapi.ts`).
+
+- **Checksums** (`pluto/artifacts/entries.py`): CRC32C in GCS's format (base64 of the
+  4-byte big-endian value). Local files are hashed with `google-crc32c`; `gs://` objects
+  are read from metadata through `google-cloud-storage`, else `gcsfs`, only if the job
+  already has one; anything else is recorded by path only (unverified). Pluto's server
+  never reads user storage, so this always runs in the user's process.
+- **`log_artifact` never blocks**: it validates the name, reads a config file, and
+  enqueues `RecordType.ARTIFACT`. The sync process reads the checksums when it sends it
+  (`payloads.log_body`), so a large checkpoint is hashed off the training process.
+  Without a sync process it sends inline.
+- **`use_artifact`**: a ref (`name:alias`) blocks on one resolve, because it must return
+  the path, and raises `ArtifactResolveError` if Pluto is unreachable. By `uri=` or
+  `config=`, it tries once with a 1 s timeout (`Op._ARTIFACT_USE_TIMEOUT_S`) and
+  otherwise enqueues `RecordType.ARTIFACT_USE`, so jobs that know their paths never
+  depend on Pluto being up. `on_mismatch='error'` raises `ArtifactChangedError` on a
+  CHANGED/MISSING result.
+- **Permanent 4xx** (bad name, a name already used with another type) and "nothing at
+  the path" are terminal: the record is `ABANDONED` with a warning
+  (`SyncStore.mark_abandoned`), not retried forever. A persistent 401 is still retried.
+- Names, types and aliases are validated client-side with the server's rules
+  (`payloads.check_name` / `check_aliases`), because a rejection in the sync process
+  could only be logged.
+
 ## Important Implementation Details
 
 ### Thread Safety
