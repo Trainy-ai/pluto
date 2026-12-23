@@ -1233,15 +1233,18 @@ def retry_sync(
             if synced == 0:
                 if owed() == 0:
                     remaining = owed(retryable_only=False)
+                    clean = none_abandoned()  # reports any before the summary
                     if verbose:
                         if remaining:
                             print(
                                 f'Synced {total_synced}; {remaining} failed and '
                                 f'remain in SQLite.'
                             )
-                        else:
+                        elif clean:
                             print(f'All {total_synced} records synced successfully.')
-                    return none_abandoned() and remaining == 0
+                        else:
+                            print(f'Synced {total_synced}; see the abandoned records.')
+                    return clean and remaining == 0
                 time.sleep(1.0)
                 continue
 

@@ -1675,9 +1675,11 @@ class Op:
             if e.permanent:
                 # Resending cannot succeed: say so now rather than queue it.
                 logger.warning(f'{tag}: use of {ref!r} was not recorded: {e}')
-            else:
-                logger.warning(f'{tag}: use of {ref!r} failed and will be retried: {e}')
-                self._queue_use(target)
+                return self._not_checked(
+                    resolved, on_mismatch, f'Pluto rejected it: {e}'
+                )
+            logger.warning(f'{tag}: use of {ref!r} failed and will be retried: {e}')
+            self._queue_use(target)
             return self._not_checked(resolved, on_mismatch)
         except Exception as e:
             # The ref resolved, so the path is known; retry recording the use.
@@ -1710,8 +1712,10 @@ class Op:
         except ArtifactRequestError as e:
             if e.permanent:
                 logger.warning(f'{tag}: use of {pending} was not recorded: {e}')
-            else:
-                self._queue_use(target)
+                return self._not_checked(
+                    pending, on_mismatch, f'Pluto rejected it: {e}'
+                )
+            self._queue_use(target)
             return self._not_checked(pending, on_mismatch)
         except Exception as e:
             logger.debug(f'{tag}: queued use of {pending}: {e}')
@@ -1748,13 +1752,17 @@ class Op:
             logger.warning(f'{tag}: artifact use was not recorded: {e}')
 
     @staticmethod
-    def _not_checked(version: ArtifactVersion, on_mismatch: str) -> ArtifactVersion:
-        """The server did not answer, so nothing compared the data: say so."""
+    def _not_checked(
+        version: ArtifactVersion,
+        on_mismatch: str,
+        reason: str = 'Pluto did not answer in time',
+    ) -> ArtifactVersion:
+        """No comparison ran (no answer, or the use was rejected): say so."""
         version.verification = 'unverified'
-        version.verification_detail = {'reason': ['Pluto did not answer in time']}
+        version.verification_detail = {'reason': [reason]}
         if on_mismatch == 'error':
             logger.warning(
-                f'{tag}: {version} was not checked (Pluto did not answer), so '
+                f'{tag}: {version} was not checked ({reason}), so '
                 f"on_mismatch='error' could not stop a changed input"
             )
         return version

@@ -940,6 +940,8 @@ def test_a_ref_use_rejected_for_good_is_not_queued(caplog):
     sync.enqueue_artifact_use.assert_not_called()
     assert 'was not recorded: Run is not in this project' in caplog.text
     assert used.verification == 'unverified'
+    reason = used.verification_detail['reason'][0]
+    assert reason.startswith('Pluto rejected it') and 'in time' not in reason
 
 
 def test_a_ref_use_that_fails_says_it_will_be_retried(caplog):
@@ -1056,3 +1058,27 @@ def test_a_row_out_of_retries_still_counts_as_unsent(tmp_path, caplog):
     assert store.get_failed_count(max_retries=2) == 0
     assert 'All records synced successfully' not in caplog.text
     assert 'NOT uploaded' in caplog.text
+
+
+def test_pluto_sync_prints_success_only_when_nothing_was_abandoned(
+    tmp_path, monkeypatch, capsys
+):
+    from pluto.sync import process as process_mod
+
+    store = SyncStore(str(tmp_path / 'sync.db'))
+    config = {'format': 'json', 'text': '{}'}
+    payload = {'name': 'm', 'type': 't', 'config': config}
+    store.enqueue('r', RecordType.ARTIFACT, payload, 1)
+    lost = store.enqueue('r', RecordType.ARTIFACT, dict(payload, name='lost'), 1)
+    store.mark_abandoned([lost], 'Artifact exists with another type')
+    ok = {'created': True, 'version': VERSION}
+    monkeypatch.setattr(
+        process_mod,
+        '_SyncUploader',
+        lambda settings, log: _uploader(lambda r: httpx.Response(200, json=ok)),
+    )
+    settings = {'sync_process_retry_max': 2, 'sync_process_retry_backoff': 0.0}
+    assert process_mod.retry_sync(store.db_path, settings, 5, verbose=True) is False
+    out = capsys.readouterr().out
+    assert 'synced successfully' not in out
+    assert '1 artifact record(s) were abandoned' in out

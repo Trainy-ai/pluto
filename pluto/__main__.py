@@ -103,9 +103,11 @@ def _cmd_sync(args: argparse.Namespace) -> None:
 
             # Check for pending records
             pending_statuses = (0, 1, 3)  # PENDING, IN_PROGRESS, FAILED
+            # ABANDONED (4) queue rows (artifact records) cannot be resent, but
+            # retry_sync reports them, so such a database is not "clean".
             pending = conn.execute(
-                'SELECT COUNT(*) FROM sync_queue WHERE status IN (?, ?, ?)',
-                pending_statuses,
+                'SELECT COUNT(*) FROM sync_queue WHERE status IN (?, ?, ?, ?)',
+                (*pending_statuses, 4),
             ).fetchone()[0]
             pending_files = conn.execute(
                 'SELECT COUNT(*) FROM file_uploads WHERE status IN (?, ?, ?)',
