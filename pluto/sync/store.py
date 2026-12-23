@@ -780,6 +780,22 @@ class SyncStore:
             return cursor.lastrowid or 0
 
     @staticmethod
+    def _record_from_row(row: sqlite3.Row) -> SyncRecord:
+        return SyncRecord(
+            id=row['id'],
+            run_id=row['run_id'],
+            record_type=RecordType(row['record_type']),
+            payload=json.loads(row['payload_json']),
+            timestamp_ms=row['timestamp_ms'],
+            step=row['step'],
+            status=SyncStatus(row['status']),
+            retry_count=row['retry_count'],
+            created_at=row['created_at'],
+            last_attempt_at=row['last_attempt_at'],
+            error_message=row['error_message'],
+        )
+
+    @staticmethod
     def _file_record_from_row(row: sqlite3.Row) -> FileRecord:
         return FileRecord(
             id=row['id'],
@@ -952,6 +968,17 @@ class SyncStore:
                 """,
                 params,
             )
+
+    def get_abandoned_records(self, run_id: Optional[str] = None) -> List[SyncRecord]:
+        """Queue records (artifact logs and uses) abandoned after a terminal failure."""
+        with self._lock:
+            query = 'SELECT * FROM sync_queue WHERE status = ?'
+            params: List[Any] = [int(SyncStatus.ABANDONED)]
+            if run_id:
+                query += ' AND run_id = ?'
+                params.append(run_id)
+            cursor = self.conn.execute(query + ' ORDER BY created_at ASC', params)
+            return [self._record_from_row(row) for row in cursor.fetchall()]
 
     def get_abandoned_files(self, run_id: Optional[str] = None) -> List[FileRecord]:
         """Get files permanently abandoned after a terminal failure."""

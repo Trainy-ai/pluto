@@ -67,6 +67,18 @@ class FileUploadResult:
     error: str = ''
 
 
+def _abandoned_records_message(records: List[SyncRecord], db_path: str) -> str:
+    names = ', '.join(
+        repr(r.payload.get('name') or r.payload.get('target', {}).get('uri') or r.id)
+        for r in records[:10]
+    )
+    return (
+        f'{len(records)} artifact record(s) were permanently abandoned after '
+        f'terminal errors and will NOT appear on the server: {names}. See '
+        f'error_message in {db_path} for reasons.'
+    )
+
+
 class _TerminalUploadError(Exception):
     """An upload failure that retrying can never fix."""
 
@@ -248,7 +260,8 @@ class SyncProcessManager:
         # is pointless), but they ARE lost data — a drain that ends with
         # abandoned files must not be reported as success.
         abandoned = self._report_abandoned_files()
-        completed = drained and not abandoned
+        abandoned_records = self._report_abandoned_records()
+        completed = drained and not abandoned and not abandoned_records
         if completed:
             self.store.mark_run_synced(self.run_id)
             logger.info('Sync process completed successfully')
@@ -281,6 +294,16 @@ class SyncProcessManager:
             f'terminal upload errors and will NOT appear on the server: '
             f'{names}. See error_message in {self.db_path} for reasons.'
         )
+        return abandoned
+
+    def _report_abandoned_records(self) -> List['SyncRecord']:
+        """Surface artifact logs and uses that were permanently abandoned, at ERROR."""
+        try:
+            abandoned = self.store.get_abandoned_records(self.run_id)
+        except Exception:
+            return []
+        if abandoned:
+            logger.error(_abandoned_records_message(abandoned, self.db_path))
         return abandoned
 
     def _terminate_process(self, timeout: float) -> None:
@@ -1006,7 +1029,10 @@ def _flush_remaining(
         """Honest exit report: never claim success while payloads are owed."""
         pending = get_total_pending()
         abandoned = store.get_abandoned_files()
-        if pending == 0 and not abandoned:
+        abandoned_records = store.get_abandoned_records()
+        if abandoned_records:
+            log.error(_abandoned_records_message(abandoned_records, store.db_path))
+        if pending == 0 and not abandoned and not abandoned_records:
             log.info(message)
             return
         if pending:
@@ -1350,23 +1376,28 @@ class _SyncUploader:
 
     def upload_artifact(self, record: SyncRecord) -> None:
         """Send an artifact version this run produced, with its entries."""
-        if not self.url_artifacts or not self.op_id:
-            return
+        run_id = self._require_artifact_settings()
         from ..artifacts.payloads import NothingAtPath, log_body
 
         try:
-            body = log_body(self.op_id, record.payload)
+            body = log_body(run_id, record.payload)
         except NothingAtPath as e:
             raise _TerminalUploadError(str(e)) from e
         self._post_artifacts('/log', body)
 
     def upload_artifact_use(self, record: SyncRecord) -> None:
         """Record a queued use by path or config."""
-        if not self.url_artifacts or not self.op_id:
-            return
+        run_id = self._require_artifact_settings()
         self._post_artifacts(
-            '/use', {'runId': self.op_id, 'target': record.payload['target']}
+            '/use', {'runId': run_id, 'target': record.payload['target']}
         )
+
+    def _require_artifact_settings(self) -> int:
+        # Raise rather than return: a silent return would mark the record as
+        # sent. Left FAILED, it is retried once the settings are complete.
+        if not self.url_artifacts or not self.op_id:
+            raise RuntimeError('artifact URL or run id is not configured')
+        return int(self.op_id)
 
     def _post_artifacts(self, path: str, body: Dict[str, Any]) -> None:
         headers = self._get_headers()

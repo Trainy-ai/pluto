@@ -8,6 +8,8 @@ import json
 import os
 from typing import Any, Dict, Mapping, Union
 
+from ..util import config_json_default, to_native_config
+
 # The server's limit (MAX_CONFIG_BYTES).
 MAX_CONFIG_BYTES = 1024 * 1024
 
@@ -22,7 +24,17 @@ def config_input(config: ConfigSource) -> Dict[str, str]:
     A path is read now, so a later edit cannot change what was used.
     """
     if isinstance(config, Mapping):
-        text = json.dumps(config, sort_keys=True, default=str)
+        try:
+            text = json.dumps(
+                _plain(to_native_config(config)),
+                sort_keys=True,
+                allow_nan=False,
+                default=config_json_default,
+            )
+        except ValueError as e:
+            raise ValueError(
+                f'config= has a value JSON cannot represent (NaN or Infinity): {e}'
+            ) from e
         fmt = 'json'
     else:
         path = os.fspath(config)
@@ -36,3 +48,12 @@ def config_input(config: ConfigSource) -> Dict[str, str]:
     if len(text.encode('utf-8')) > MAX_CONFIG_BYTES:
         raise ValueError('config= is larger than 1 MB')
     return {'format': fmt, 'text': text}
+
+
+def _plain(value: Any) -> Any:
+    """Any mapping (not only dict) becomes a dict: sent as JSON, not as its repr."""
+    if isinstance(value, Mapping):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value

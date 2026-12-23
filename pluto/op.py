@@ -1451,9 +1451,11 @@ class Op:
         recorded by path only. Identical content reuses the existing version.
 
         This does not block training: the sync process reads the checksums and
-        sends the version in the background. Call it after the checkpoint write
-        has finished (from the completion callback with async checkpointing).
-        In distributed training, call it from rank 0.
+        sends the version in the background (with the sync process disabled, a
+        background thread does, without the sync process's crash safety). Call
+        it after the checkpoint write has finished (from the completion
+        callback with async checkpointing). In distributed training, call it
+        from rank 0.
 
         Args:
             name: Artifact name, e.g. ``'llama-sft'``.
@@ -1507,8 +1509,10 @@ class Op:
         if self._sync_manager is not None:
             self._sync_manager.enqueue_artifact(payload, int(time.time() * 1000))
         else:
-            # No sync process (legacy mode): read the checksums and send now.
-            self._log_artifact_now(payload)
+            # No sync process (legacy mode): read the checksums and send from a
+            # background thread, as tags and config are sent in this mode, so
+            # the call still returns at once.
+            self._in_background(self._log_artifact_now, payload)
         return pending
 
     def _log_artifact_now(self, payload: Dict[str, Any]) -> None:
@@ -1546,12 +1550,18 @@ class Op:
         - ``use_artifact('pretrain-mix', type='dataset-mixture', config='mix.yaml')``:
           a config input. Registered as a version if its content is new.
 
-        The path forms make one quick attempt to record the use and queue it
-        otherwise, so a job that knows its paths never depends on Pluto being
-        up.
+        The path forms make one quick attempt to record the use. A transient
+        failure (unreachable, timeout, 5xx, 401) is queued and sent by the sync
+        process (with the sync process disabled, retried once from a
+        background thread), so a job that knows its paths never depends on
+        Pluto being up. A permanent error, such as a path nothing was logged at
+        without ``ref`` and ``type`` to register it, is logged as a warning and
+        not retried.
 
-        Checking: the current CRC32C at the version's path (from local bytes or
-        GCS metadata) is compared with what was logged. The result is in
+        Checking: the current CRC32C at the version's path is compared with
+        what was logged, before this returns, so it can stop a run from loading
+        changed data. For GCS this is a metadata read; for local files the
+        bytes are read once to compute it, in proportion to their size. The result is in
         ``.verification``: ``'matched'``, ``'changed'``, ``'missing'`` or
         ``'unverified'`` (logged without checksums, or nothing to compare).
 
@@ -1682,6 +1692,24 @@ class Op:
             self._sync_manager.enqueue_artifact_use(
                 {'target': target}, int(time.time() * 1000)
             )
+        else:
+            self._in_background(self._use_now, target)
+
+    def _use_now(self, target: Dict[str, Any]) -> None:
+        client = self._artifact_client()
+        if client is None or self.settings._op_id is None:
+            return
+        try:
+            client.use(self.settings._op_id, target)
+        except Exception as e:
+            logger.warning(f'{tag}: artifact use was not recorded: {e}')
+
+    @staticmethod
+    def _in_background(fn: Callable[..., None], *args: Any) -> None:
+        thread = threading.Thread(
+            target=fn, args=args, daemon=True, name='pluto-artifacts'
+        )
+        thread.start()
 
     def _check_verification(self, version: ArtifactVersion, on_mismatch: str) -> None:
         if version.verification not in ('changed', 'missing'):

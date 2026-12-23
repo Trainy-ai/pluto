@@ -233,16 +233,24 @@ storage: Pluto keeps the path and a CRC32C per object. Server side:
 - **`log_artifact` never blocks**: it validates the name, reads a config file, and
   enqueues `RecordType.ARTIFACT`. The sync process reads the checksums when it sends it
   (`payloads.log_body`), so a large checkpoint is hashed off the training process.
-  Without a sync process it sends inline.
+  With the sync process disabled (legacy mode) a daemon thread reads and sends it, as
+  tags and config are sent directly in that mode, without the queue's crash safety.
 - **`use_artifact`**: a ref (`name:alias`) blocks on one resolve, because it must return
   the path, and raises `ArtifactResolveError` if Pluto is unreachable. By `uri=` or
-  `config=`, it tries once with a 1 s timeout (`Op._ARTIFACT_USE_TIMEOUT_S`) and
-  otherwise enqueues `RecordType.ARTIFACT_USE`, so jobs that know their paths never
-  depend on Pluto being up. `on_mismatch='error'` raises `ArtifactChangedError` on a
-  CHANGED/MISSING result.
+  `config=`, it tries once with a 1 s timeout (`Op._ARTIFACT_USE_TIMEOUT_S`); a
+  transient failure (network, 5xx, 401) is enqueued as `RecordType.ARTIFACT_USE`, or
+  retried once from a daemon thread in legacy mode, so jobs that know their paths never
+  depend on Pluto being up. A permanent 4xx (e.g. an unregistered path) is a warning,
+  not queued. `on_mismatch='error'` raises `ArtifactChangedError` on a CHANGED/MISSING
+  result. The check runs before the call returns: a metadata read for GCS, a full read
+  of local files.
 - **Permanent 4xx** (bad name, a name already used with another type) and "nothing at
   the path" are terminal: the record is `ABANDONED` with a warning
   (`SyncStore.mark_abandoned`), not retried forever. A persistent 401 is still retried.
+  Abandoned records are reported at ERROR by `finish()` and `pluto sync`
+  (`get_abandoned_records`), and a run with any is not marked synced, as with abandoned
+  files. A missing `url_artifacts` raises (the record stays FAILED) rather than letting
+  the uploader no-op and the record count as sent; `pluto sync` passes it explicitly.
 - Names, types and aliases are validated client-side with the server's rules
   (`payloads.check_name` / `check_aliases`), because a rejection in the sync process
   could only be logged.

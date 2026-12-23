@@ -81,6 +81,7 @@ def _cmd_sync(args: argparse.Namespace) -> None:
             'url_message': settings.url_message,
             'url_update_config': settings.url_update_config,
             'url_update_tags': settings.url_update_tags,
+            'url_artifacts': settings.url_artifacts,
         }
     )
     settings_dict['_auth'] = auth

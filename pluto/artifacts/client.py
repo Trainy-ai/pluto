@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional
 
 import httpx
 
+from ..iface import RETRYABLE_STATUS_CODES, _server_error_message
 from .version import ArtifactError
 
 
@@ -22,7 +23,10 @@ class ArtifactRequestError(ArtifactError):
     @property
     def permanent(self) -> bool:
         """A 4xx other than a timeout or rate limit: resending cannot succeed."""
-        return 400 <= self.status_code < 500 and self.status_code not in (408, 429)
+        return (
+            400 <= self.status_code < 500
+            and self.status_code not in RETRYABLE_STATUS_CODES
+        )
 
 
 class ArtifactClient:
@@ -66,13 +70,5 @@ class ArtifactClient:
         )
         if response.is_success:
             return response.json()
-        raise ArtifactRequestError(_error_message(response), response.status_code)
-
-
-def _error_message(response: httpx.Response) -> str:
-    try:
-        body = response.json()
-    except ValueError:
-        return f'HTTP {response.status_code}'
-    error = body.get('error') if isinstance(body, dict) else None
-    return str(error) if error else f'HTTP {response.status_code}'
+        message = _server_error_message(response) or f'HTTP {response.status_code}'
+        raise ArtifactRequestError(message, response.status_code)

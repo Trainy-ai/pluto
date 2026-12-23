@@ -25,7 +25,7 @@ def check_name(value: str, what: str, max_length: int) -> None:
         not isinstance(value, str)
         or not value
         or len(value) > max_length
-        or not _NAME_RE.match(value)
+        or not _NAME_RE.fullmatch(value)
     ):
         raise ValueError(
             f"{what} must be 1-{max_length} letters, digits, '.', '_' or '-', "
@@ -42,7 +42,7 @@ def check_aliases(aliases: Optional[List[str]]) -> List[str]:
         raise ValueError(f'at most {MAX_ALIASES} aliases')
     for alias in aliases:
         check_name(alias, 'alias', 128)
-        if _RESERVED_ALIAS_RE.match(alias):
+        if _RESERVED_ALIAS_RE.fullmatch(alias):
             raise ValueError(f"'latest' and 'v<N>' are reserved; got alias {alias!r}")
     return list(aliases)
 

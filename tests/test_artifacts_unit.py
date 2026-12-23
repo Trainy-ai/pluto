@@ -35,6 +35,13 @@ from pluto.sync.store import RecordType, SyncStatus, SyncStore
 HELLO_CRC = 'yZRlqg=='  # CRC32C of b'hello world', as GCS reports it
 
 
+@pytest.fixture(autouse=True)
+def _no_real_storage(monkeypatch):
+    """No test reaches real GCS, or gcsfs unless a test adds it."""
+    monkeypatch.setattr(entries_mod, '_gcs_client', lambda: None)
+    monkeypatch.setitem(sys.modules, 'gcsfs', None)
+
+
 # ---------------------------------------------------------------- checksums
 
 
@@ -159,36 +166,42 @@ def test_gcs_directory_without_its_slash_is_listed():
     assert [e['uri'] for e in seen.entries] == ['gs://b/ckpt/a']
 
 
-def test_gcs_without_any_client_is_path_only(monkeypatch):
-    monkeypatch.setattr(entries_mod, '_gcs_client', lambda: None)
-    monkeypatch.setitem(sys.modules, 'gcsfs', None)  # import raises ImportError
-    seen = observe('gs://b/ckpt/')
+def test_gcs_without_any_client_is_path_only():
+    seen = observe('gs://b/ckpt/')  # the autouse fixture removes both clients
     assert seen.entries is None
     assert 'google-cloud-storage or gcsfs' in seen.note
 
 
-def test_gcs_through_gcsfs(monkeypatch):
-    infos = {
-        'b/ckpt/a': {
-            'name': 'b/ckpt/a',
-            'size': 11,
-            'crc32c': HELLO_CRC,
-            'type': 'file',
-        },
-        'b/ckpt/sub': {'name': 'b/ckpt/sub', 'size': 0, 'type': 'directory'},
-    }
+def _gcsfs(monkeypatch, directories):
     fs = MagicMock()
     fs.isfile.return_value = False
-    fs.find.return_value = infos
-    monkeypatch.setattr(entries_mod, '_gcs_client', lambda: None)
+    fs.walk.side_effect = lambda path, detail: iter(directories)
     monkeypatch.setitem(
         sys.modules, 'gcsfs', types.SimpleNamespace(GCSFileSystem=lambda: fs)
     )
+    return fs
+
+
+def test_gcs_through_gcsfs(monkeypatch):
+    a = {'name': 'b/ckpt/a', 'size': 11, 'crc32c': HELLO_CRC, 'type': 'file'}
+    _gcsfs(monkeypatch, [('b/ckpt', {'sub': {}}, {'b/ckpt/a': a})])
     seen = observe('gs://b/ckpt/')
     assert seen.entries == [{'uri': 'gs://b/ckpt/a', 'size': 11, 'crc32c': HELLO_CRC}]
 
 
-# ---------------------------------------------------------------- configs and payloads
+def test_gcsfs_stops_listing_at_the_cap(monkeypatch):
+    monkeypatch.setattr(entries_mod, 'MAX_ENTRIES', 2)
+    pulled: List[int] = []
+
+    def directories():
+        for i in range(100):
+            pulled.append(i)
+            name = f'b/ckpt/{i}'
+            yield ('b/ckpt', {}, {name: {'name': name, 'size': 1}})
+
+    _gcsfs(monkeypatch, directories())
+    assert observe('gs://b/ckpt/').entries is None
+    assert len(pulled) == 3  # stopped one past the cap, not after listing all 100
 
 
 def test_config_input_from_dict_yaml_and_json(tmp_path):
@@ -557,3 +570,120 @@ def test_use_of_a_config_registers_it(tmp_path):
     assert mix.config == {'seed': 1} and mix.kind == 'config'
     with pytest.raises(ValueError, match='name and type'):
         run.use_artifact(config={'seed': 1})
+
+
+# ---------------------------------------------------------------- review fixes
+
+
+def test_an_empty_uri_is_rejected_not_read_as_the_working_directory():
+    for empty in ('', '  '):
+        with pytest.raises(ValueError, match='empty'):
+            normalize_uri(empty)
+
+
+def test_an_unreadable_subdirectory_makes_the_path_unverified(tmp_path, monkeypatch):
+    (tmp_path / 'ok.bin').write_bytes(b'x')
+
+    def walk(root, onerror=None):
+        yield str(tmp_path), [], ['ok.bin']
+        onerror(PermissionError('denied: sub'))
+
+    monkeypatch.setattr(entries_mod.os, 'walk', walk)
+    seen = observe(str(tmp_path))
+    assert seen.entries is None  # not a partial listing that could match
+    assert 'denied' in seen.note
+
+
+def test_config_input_from_other_mappings_and_without_nan():
+    from collections import OrderedDict
+    from types import MappingProxyType
+
+    nested = MappingProxyType({'opt': OrderedDict(lr=0.1), 'steps': (1, 2)})
+    assert json.loads(config_input(nested)['text']) == {
+        'opt': {'lr': 0.1},
+        'steps': [1, 2],
+    }
+    for bad in (float('nan'), float('inf')):
+        with pytest.raises(ValueError, match='NaN or Infinity'):
+            config_input({'lr': bad})
+
+
+def test_a_trailing_newline_does_not_pass_as_a_name():
+    with pytest.raises(ValueError):
+        check_name('ckpt\n', 'name', 255)
+    with pytest.raises(ValueError):
+        check_aliases(['best\n'])
+
+
+def test_a_missing_artifacts_url_keeps_the_record_instead_of_dropping_it(tmp_path):
+    store = SyncStore(str(tmp_path / 'sync.db'))
+    config = {'format': 'json', 'text': '{}'}
+    payload = {'name': 'mix', 'type': 'm', 'config': config}
+    store.enqueue('r', RecordType.ARTIFACT, payload, 1)
+    uploader = _uploader(lambda request: httpx.Response(200, json={}))
+    uploader.url_artifacts = ''  # e.g. a `pluto sync` that did not pass it
+    assert _sync_records_batch(store, uploader, logging.getLogger('test'), 5) == 0
+    row = store.conn.execute('SELECT status FROM sync_queue').fetchone()
+    assert SyncStatus(row[0]) == SyncStatus.FAILED
+
+
+def test_abandoned_artifacts_are_reported_and_the_run_is_not_synced(tmp_path, caplog):
+    from pluto.sync.process import SyncProcessManager
+
+    store = SyncStore(str(tmp_path / 'sync.db'))
+    payload = {'name': 'ckpt', 'type': 't', 'uri': '/x'}
+    rid = store.enqueue('r', RecordType.ARTIFACT, payload, 1)
+    store.mark_abandoned([rid], 'Artifact exists with another type')
+    assert [r.payload['name'] for r in store.get_abandoned_records('r')] == ['ckpt']
+
+    manager = SyncProcessManager.__new__(SyncProcessManager)
+    manager.store, manager.run_id, manager.db_path = store, 'r', store.db_path
+    with caplog.at_level(logging.ERROR):
+        assert manager._report_abandoned_records()
+    assert '1 artifact record(s) were permanently abandoned' in caplog.text
+    assert "'ckpt'" in caplog.text
+
+
+def test_an_auth_failure_is_queued_not_dropped():
+    sync = MagicMock()
+    run = _run(
+        lambda r: httpx.Response(401, json={'error': 'Unauthorized'}),
+        sync_manager=sync,
+    )
+    run.use_artifact(uri='gs://b/ckpt/')
+    sync.enqueue_artifact_use.assert_called_once()
+
+
+def test_server_errors_keep_their_specific_reason():
+    def handler(request):
+        body = {'error': 'Unauthorized', 'message': 'API key has expired'}
+        return httpx.Response(403, json=body)
+
+    with pytest.raises(ArtifactResolveError, match='API key has expired'):
+        _run(handler).use_artifact('llama-sft:best')
+
+
+def test_without_a_sync_process_log_and_use_go_through_a_thread(monkeypatch):
+    threads: List[Any] = []
+    monkeypatch.setattr(
+        Op, '_in_background', staticmethod(lambda fn, *a: threads.append((fn, a)))
+    )
+    sent: List[Any] = []
+
+    def handler(request):
+        sent.append(request.url.path)
+        if request.url.path.endswith('/use') and len(sent) == 1:
+            raise httpx.ConnectError('down', request=request)
+        return httpx.Response(200, json={'created': True, 'version': VERSION})
+
+    run = _run(handler)  # no sync manager: legacy mode
+    run.log_artifact('mix', 'm', config={'a': 1})
+    assert sent == []  # returned before anything was sent
+    run.use_artifact(uri='gs://b/in/')
+    for fn, args in threads:
+        fn(*args)
+    assert sent == [
+        '/api/artifacts/use',  # the quick attempt, which failed
+        '/api/artifacts/log',
+        '/api/artifacts/use',  # retried once from the thread
+    ]

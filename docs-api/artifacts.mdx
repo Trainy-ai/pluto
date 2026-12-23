@@ -32,9 +32,11 @@ metadata through a storage client the job already has
 recorded by path only. Identical content reuses the existing version.
 
 This does not block training: the sync process reads the checksums and
-sends the version in the background. Call it after the checkpoint write
-has finished (from the completion callback with async checkpointing).
-In distributed training, call it from rank 0.
+sends the version in the background (with the sync process disabled, a
+background thread does, without the sync process's crash safety). Call
+it after the checkpoint write has finished (from the completion
+callback with async checkpointing). In distributed training, call it
+from rank 0.
 
 | Parameter | Type | Description |
 | --- | --- | --- |
@@ -85,12 +87,18 @@ Three forms:
 - `use_artifact('pretrain-mix', type='dataset-mixture', config='mix.yaml')`:
   a config input. Registered as a version if its content is new.
 
-The path forms make one quick attempt to record the use and queue it
-otherwise, so a job that knows its paths never depends on Pluto being
-up.
+The path forms make one quick attempt to record the use. A transient
+failure (unreachable, timeout, 5xx, 401) is queued and sent by the sync
+process (with the sync process disabled, retried once from a
+background thread), so a job that knows its paths never depends on
+Pluto being up. A permanent error, such as a path nothing was logged at
+without `ref` and `type` to register it, is logged as a warning and
+not retried.
 
-Checking: the current CRC32C at the version's path (from local bytes or
-GCS metadata) is compared with what was logged. The result is in
+Checking: the current CRC32C at the version's path is compared with
+what was logged, before this returns, so it can stop a run from loading
+changed data. For GCS this is a metadata read; for local files the
+bytes are read once to compute it, in proportion to their size. The result is in
 `.verification`: `'matched'`, `'changed'`, `'missing'` or
 `'unverified'` (logged without checksums, or nothing to compare).
 

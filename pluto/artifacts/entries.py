@@ -47,6 +47,8 @@ def is_local(uri: str) -> bool:
 def normalize_uri(uri: str) -> str:
     """Local paths become absolute, which is what the server accepts."""
     uri = os.fspath(uri)
+    if not uri.strip():
+        raise ValueError('uri must not be empty')
     if uri.startswith('file://'):
         uri = uri[len('file://') :]
     if is_local(uri):
@@ -77,7 +79,9 @@ def _observe_local(root: str) -> Observation:
     if not os.path.isdir(root):
         return Observation(root, [])
     entries: List[Entry] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    # An unreadable subdirectory raises (and the path is recorded unverified)
+    # rather than being skipped: a partial listing could falsely match.
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise):
         dirnames.sort()
         for filename in sorted(filenames):
             if len(entries) >= MAX_ENTRIES:
@@ -86,6 +90,10 @@ def _observe_local(root: str) -> Observation:
             if os.path.isfile(path):
                 entries.append(_local_entry(path))
     return Observation(root, entries)
+
+
+def _raise(error: OSError) -> None:
+    raise error
 
 
 def _local_entry(path: str) -> Entry:
@@ -143,13 +151,13 @@ def _observe_gcsfs(root: str, fs: Any, bucket_name: str, name: str) -> Observati
     if name and not name.endswith('/') and fs.isfile(path):
         return Observation(root, [_gcsfs_entry(fs.info(path))])
     entries: List[Entry] = []
-    found = fs.find(path.rstrip('/') + '/', detail=True)
-    for info in sorted(found.values(), key=lambda i: i['name']):
-        if info.get('type') == 'directory':
-            continue
-        if len(entries) >= MAX_ENTRIES:
-            return _too_many(root)
-        entries.append(_gcsfs_entry(info))
+    # walk() yields one directory at a time, so a huge prefix stops at the cap
+    # instead of being listed into memory first.
+    for _dirpath, _dirs, files in fs.walk(path.rstrip('/') + '/', detail=True):
+        for info in files.values():
+            if len(entries) >= MAX_ENTRIES:
+                return _too_many(root)
+            entries.append(_gcsfs_entry(info))
     return Observation(root, entries)
 
 
