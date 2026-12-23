@@ -40,14 +40,20 @@ class ArtifactClient:
     ) -> Dict[str, Any]:
         params = {'projectName': project, 'ref': ref}
         body = self._request('GET', '/resolve', params=params, timeout=timeout)
-        return _field(body, 'version')
+        return _version(body)
 
     def use(
         self, run_id: int, target: Dict[str, Any], timeout: Optional[float] = None
     ) -> Dict[str, Any]:
         body = {'runId': run_id, 'target': target}
         result = self._request('POST', '/use', json=body, timeout=timeout)
-        _field(result, 'version')
+        _version(result)
+        verification = result.get('verification')
+        if verification is not None and not (
+            isinstance(verification, dict)
+            and verification.get('status') in _VERIFICATION_STATUSES
+        ):
+            raise ArtifactRequestError('the server sent an unknown verification', 502)
         return result
 
     def log(
@@ -81,8 +87,15 @@ class ArtifactClient:
         raise ArtifactRequestError(message, response.status_code)
 
 
-def _field(body: Dict[str, Any], key: str) -> Any:
-    """A required field of a 2xx body; a retryable request error if missing."""
-    if not isinstance(body.get(key), dict):
-        raise ArtifactRequestError(f'the server response has no {key!r}', 502)
-    return body[key]
+_VERIFICATION_STATUSES = ('MATCHED', 'CHANGED', 'MISSING', 'UNVERIFIED')
+
+
+def _version(body: Dict[str, Any]) -> Dict[str, Any]:
+    """The ``version`` of a 2xx body, with the id the SDK needs; a retryable
+    request error (handled like an outage) if it is missing or malformed."""
+    version = body.get('version')
+    if not isinstance(version, dict):
+        raise ArtifactRequestError("the server response has no 'version'", 502)
+    if not isinstance(version.get('id'), str) or not version['id']:
+        raise ArtifactRequestError("the server's version has no id", 502)
+    return version

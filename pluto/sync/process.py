@@ -261,7 +261,7 @@ class SyncProcessManager:
         # abandoned files must not be reported as success.
         abandoned = self._report_abandoned_files()
         abandoned_records = self._report_abandoned_records()
-        unsent = self._report_unsent_artifacts()
+        unsent = self._report_unsent_records()
         completed = drained and not abandoned and not abandoned_records and not unsent
         if completed:
             self.store.mark_run_synced(self.run_id)
@@ -307,16 +307,19 @@ class SyncProcessManager:
             logger.error(_abandoned_records_message(abandoned, self.db_path))
         return abandoned
 
-    def _report_unsent_artifacts(self) -> List['SyncRecord']:
-        """Warn about artifact records that failed transiently and are not sent yet."""
+    def _report_unsent_records(self) -> int:
+        """Warn about records that failed transiently and are not sent yet."""
         try:
-            unsent = self.store.get_unsent_artifact_records(self.run_id)
+            unsent = self.store.get_retryable_failed_count(
+                self.settings.get('sync_process_retry_max', 5), self.run_id
+            )
         except Exception:
-            return []
+            return 0
         if unsent:
             logger.warning(
-                f'{len(unsent)} artifact record(s) are not sent yet; they are kept '
-                f'in {self.db_path}. Run `pluto sync {self.db_path}` to retry.'
+                f'{unsent} record(s) failed to upload and are not sent yet; they '
+                f'are kept in {self.db_path}. Run `pluto sync {self.db_path}` to '
+                f'retry.'
             )
         return unsent
 
@@ -1037,7 +1040,13 @@ def _flush_remaining(
     min_batch_time = 2.0
 
     def get_total_pending() -> int:
-        return store.get_pending_count() + store.get_pending_file_count()
+        # FAILED rows still eligible for a retry are owed too: without them a
+        # pass that fails would end in a success report.
+        return (
+            store.get_pending_count()
+            + store.get_retryable_failed_count(max_retries)
+            + store.get_pending_file_count()
+        )
 
     def report_final_state(message: str) -> None:
         """Honest exit report: never claim success while payloads are owed."""

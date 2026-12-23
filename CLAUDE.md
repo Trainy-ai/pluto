@@ -260,9 +260,9 @@ storage: Pluto keeps the path and a CRC32C per object. Server side:
   (`get_abandoned_records`), and a run with any is not marked synced, as with abandoned
   files. A missing `url_artifacts` raises (the record stays FAILED) rather than letting
   the uploader no-op and the record count as sent; `pluto sync` passes it explicitly.
-  `get_pending_count()` counts only PENDING/IN_PROGRESS, so `finish()` also checks
-  `get_unsent_artifact_records()` (FAILED, awaiting retry) before marking the run
-  synced. Like other queue records, artifacts stop retrying after
+  `get_pending_count()` counts only PENDING/IN_PROGRESS, so `finish()` and the shutdown
+  drain also count `get_retryable_failed_count()` (FAILED, still under the retry limit,
+  any record type) before marking the run synced or reporting success. Like other queue records, artifacts stop retrying after
   `sync_process_retry_max` failed flushes; the rows stay in SQLite for `pluto sync`.
 - SQLite errors while enqueueing are logged, not raised, as in `log()`.
 - Names, types and aliases are validated client-side with the server's rules

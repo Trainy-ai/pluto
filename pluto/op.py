@@ -1668,13 +1668,22 @@ class Op:
             seen = observe(version['rootUri'])
             if seen.entries is not None:
                 target['observed'] = seen.entries
+        resolved = ArtifactVersion.from_server(version)
         try:
             result = client.use(self.settings._op_id, target)
+        except ArtifactRequestError as e:
+            if e.permanent:
+                # Resending cannot succeed: say so now rather than queue it.
+                logger.warning(f'{tag}: use of {ref!r} was not recorded: {e}')
+            else:
+                logger.warning(f'{tag}: use of {ref!r} failed and will be retried: {e}')
+                self._queue_use(target)
+            return self._not_checked(resolved, on_mismatch)
         except Exception as e:
-            # The ref resolved, so the path is known; record the use later.
-            logger.warning(f'{tag}: use of {ref!r} will be recorded later: {e}')
+            # The ref resolved, so the path is known; retry recording the use.
+            logger.warning(f'{tag}: use of {ref!r} failed and will be retried: {e}')
             self._queue_use(target)
-            return self._not_checked(ArtifactVersion.from_server(version), on_mismatch)
+            return self._not_checked(resolved, on_mismatch)
         used = ArtifactVersion.from_server(
             result['version'], result.get('verification')
         )
@@ -1728,6 +1737,10 @@ class Op:
     def _use_now(self, target: Dict[str, Any]) -> None:
         client = self._artifact_client()
         if client is None or self.settings._op_id is None:
+            logger.warning(
+                f'{tag}: artifact use was not recorded: this run is not '
+                f'connected to Pluto'
+            )
             return
         try:
             client.use(self.settings._op_id, target)

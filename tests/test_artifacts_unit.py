@@ -758,10 +758,11 @@ def test_a_success_without_a_version_is_queued_not_raised():
         run.use_artifact('mix:latest')
 
 
-def test_unsent_artifacts_keep_the_run_from_being_marked_synced(tmp_path, caplog):
+def test_a_retryable_failure_keeps_stop_from_marking_the_run_synced(tmp_path, caplog):
     from pluto.sync.process import SyncProcessManager
 
     store = SyncStore(str(tmp_path / 'sync.db'))
+    store.register_run('r', 'proj', 42)
     payload = {'name': 'ckpt', 'type': 't', 'uri': '/x'}
     rid = store.enqueue('r', RecordType.ARTIFACT, payload, 1)
     store.mark_failed([rid], 'HTTP 503')
@@ -769,9 +770,33 @@ def test_unsent_artifacts_keep_the_run_from_being_marked_synced(tmp_path, caplog
 
     manager = SyncProcessManager.__new__(SyncProcessManager)
     manager.store, manager.run_id, manager.db_path = store, 'r', store.db_path
+    manager.settings = {'sync_process_retry_max': 5}
+    manager._started = True
+    manager._terminate_process = lambda timeout: None
     with caplog.at_level(logging.WARNING):
-        assert manager._report_unsent_artifacts()
+        assert manager.stop(timeout=1) is False
     assert 'not sent yet' in caplog.text and 'pluto sync' in caplog.text
+    synced = store.conn.execute("SELECT fully_synced FROM runs WHERE run_id = 'r'")
+    assert synced.fetchone()[0] == 0
+
+
+def test_the_shutdown_drain_does_not_report_success_after_a_failed_retry(
+    tmp_path, caplog
+):
+    from pluto.sync.process import _flush_remaining
+
+    store = SyncStore(str(tmp_path / 'sync.db'))
+    config = {'format': 'json', 'text': '{}'}
+    rid = store.enqueue(
+        'r', RecordType.ARTIFACT, {'name': 'm', 'type': 't', 'config': config}, 1
+    )
+    store.mark_failed([rid], 'HTTP 503')
+    uploader = _uploader(lambda request: httpx.Response(503))
+    log = logging.getLogger('test-drain')
+    with caplog.at_level(logging.INFO, logger='test-drain'):
+        _flush_remaining(store, uploader, log, timeout=6.0, max_retries=10)
+    assert 'All records synced successfully' not in caplog.text
+    assert 'NOT uploaded' in caplog.text
 
 
 # ------------------------------------------------- second review (ae74ba1)
@@ -880,3 +905,60 @@ def test_teardown_waits_for_legacy_artifact_sends(caplog):
         run._join_artifact_threads(timeout=0.1)
     assert '1 artifact record(s) were still being sent' in caplog.text
     stuck.set()
+
+
+# ------------------------------------------------- CodeRabbit follow-ups
+
+
+def test_malformed_success_bodies_are_request_errors_not_crashes():
+    sync = MagicMock()
+
+    def bad_resolve(request):
+        return httpx.Response(200, json={'version': {}})
+
+    with pytest.raises(ArtifactResolveError, match='no id'):
+        _run(bad_resolve, sync_manager=sync).use_artifact('llama-sft:best')
+
+    def bad_status(request):
+        body = {'version': VERSION, 'verification': {'status': 1}}
+        return httpx.Response(200, json=body)
+
+    used = _run(bad_status, sync_manager=sync).use_artifact(uri='gs://b/in/')
+    assert used.verification == 'unverified'  # handled like an outage
+    sync.enqueue_artifact_use.assert_called_once()
+
+
+def test_a_ref_use_rejected_for_good_is_not_queued(caplog):
+    def handler(request):
+        if request.url.path.endswith('/resolve'):
+            return httpx.Response(200, json={'version': VERSION})
+        return httpx.Response(409, json={'error': 'Run is not in this project'})
+
+    sync = MagicMock()
+    with caplog.at_level(logging.WARNING):
+        used = _run(handler, sync_manager=sync).use_artifact('llama-sft:best')
+    sync.enqueue_artifact_use.assert_not_called()
+    assert 'was not recorded: Run is not in this project' in caplog.text
+    assert used.verification == 'unverified'
+
+
+def test_a_ref_use_that_fails_says_it_will_be_retried(caplog):
+    def handler(request):
+        if request.url.path.endswith('/resolve'):
+            return httpx.Response(200, json={'version': VERSION})
+        return httpx.Response(503)
+
+    sync = MagicMock()
+    with caplog.at_level(logging.WARNING):
+        _run(handler, sync_manager=sync).use_artifact('llama-sft:best')
+    sync.enqueue_artifact_use.assert_called_once()
+    assert 'failed and will be retried' in caplog.text
+    assert 'recorded later' not in caplog.text
+
+
+def test_a_legacy_retry_without_a_connection_warns(caplog):
+    run = _run()
+    run.settings._op_id = None
+    with caplog.at_level(logging.WARNING):
+        run._use_now({'uri': 'gs://b/in/'})
+    assert 'not recorded: this run is not connected' in caplog.text
