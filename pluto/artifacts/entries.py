@@ -75,9 +75,15 @@ def observe(uri: str, gcs_client: Any = None) -> Observation:
 
 
 def _observe_local(root: str) -> Observation:
-    if os.path.isfile(root):
+    # Only a missing path is "nothing there". Any other stat error (permission,
+    # EIO, a stale NFS handle) raises, so the path is recorded unverified.
+    try:
+        mode = os.stat(root).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return Observation(root, [])
+    if stat.S_ISREG(mode):
         return Observation(root, [_local_entry(root)])
-    if not os.path.isdir(root):
+    if not stat.S_ISDIR(mode):
         return Observation(root, [])
     entries: List[Entry] = []
     # Anything that would make the listing partial raises, so the path is

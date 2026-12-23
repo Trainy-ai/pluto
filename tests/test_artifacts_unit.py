@@ -962,3 +962,19 @@ def test_a_legacy_retry_without_a_connection_warns(caplog):
     with caplog.at_level(logging.WARNING):
         run._use_now({'uri': 'gs://b/in/'})
     assert 'not recorded: this run is not connected' in caplog.text
+
+
+def test_a_root_that_cannot_be_read_is_unverified_not_empty(tmp_path, monkeypatch):
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path) == str(tmp_path / 'ckpt'):
+            raise PermissionError('denied: ckpt')
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(entries_mod.os, 'stat', stat)
+    seen = observe(str(tmp_path / 'ckpt'))
+    assert seen.entries is None and 'denied' in seen.note
+    assert observe(str(tmp_path / 'missing')).entries == []
+    (tmp_path / 'file').write_bytes(b'x')
+    assert observe(str(tmp_path / 'file' / 'below')).entries == []  # NotADirectoryError
